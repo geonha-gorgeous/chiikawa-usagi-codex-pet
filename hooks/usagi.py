@@ -2,6 +2,7 @@
 """Play one Usagi cue for a Codex hook event on macOS."""
 
 import argparse
+import hashlib
 from contextlib import closing
 import json
 from pathlib import Path
@@ -12,30 +13,12 @@ import sys
 import time
 
 
-START = ("ura.mp3", "haiyaha.mp3", "bryy.mp3", "puriyaha.mp3", "wula-high.mp3")
-WORK = ("bryy.mp3", "wulala.mp3", "sniff.mp3", "puriyaha.mp3", "wula-high.mp3",
-        "haiyaha.mp3", "ura.mp3")
-FINISH = ("fight.mp3", "wulala.mp3", "bryy.mp3", "wula-high.mp3",
-          "unayaha.mp3", "puriyaha.mp3")
 ATTENTION = ("huh.mp3", "wuyayiha.mp3", "puriyaha.mp3")
-FAILURE = ("huh.mp3", "yaha-long.mp3", "wuyayiha.mp3")
-EVENTS = {
-    "SessionStart": START,
-    "UserPromptSubmit": START,
-    "PreToolUse": WORK,
-    "PostToolUse": WORK,
-    "PermissionRequest": ATTENTION,
-    "SubagentStart": START,
-    "SubagentStop": FINISH,
-    "PreModelRequest": WORK,
-    "PostModelRequest": WORK,
-    "PreCompact": START,
-    "PostCompact": FINISH,
-    "Interrupt": ATTENTION,
-    "Stop": FINISH,
-    "SessionEnd": FINISH,
-}
-ALL_CLIPS = tuple(sorted(set(START + WORK + FINISH + ATTENTION + FAILURE)))
+ALL_CLIPS = ("bryy.mp3", "fight.mp3", "haiyaha.mp3", "huh.mp3", "puriyaha.mp3",
+             "sniff.mp3", "unayaha.mp3", "ura.mp3", "wula-high.mp3", "wulala.mp3",
+             "wuyayiha.mp3", "yaha-long.mp3")
+EVENTS = ("PermissionRequest", "PreToolUse")
+QUESTION_TOOLS = {"request_user_input", "request_user_input_async"}
 PACK = Path(__file__).resolve().parent
 SOUNDS = PACK / "sounds"
 DATABASE = PACK / "state" / "cues.sqlite3"
@@ -51,30 +34,29 @@ def identifier(payload, *keys):
     return ""
 
 
-def is_failure(event, payload):
-    if event == "PostModelRequest":
-        return payload.get("status") == "failed"
-    response = payload.get("tool_response")
-    if event != "PostToolUse" or not isinstance(response, dict):
-        return False
-    return (
-        response.get("isError") is True or response.get("is_error") is True
-        or response.get("success") is False or response.get("status") in ("failed", "error")
-        or any(type(response.get(k)) in (int, float) and response[k] != 0
-               for k in ("exit_code", "exitCode"))
-    )
-
-
 def dispatch(event, payload):
-    """Choose and launch the cue in one transaction shared by concurrent hooks."""
-    failure = is_failure(event, payload)
-    pool = FAILURE if failure else EVENTS[event]
-    candidates = [name for name in pool if (SOUNDS / name).is_file()]
+    """Speak only for an approval or an explicit request for the user's input."""
+    tool = identifier(payload, "tool_name").removeprefix("functions.")
+    if event != "PermissionRequest" and not (event == "PreToolUse" and tool in QUESTION_TOOLS):
+        return
+    candidates = [name for name in ATTENTION if (SOUNDS / name).is_file()]
     if not candidates:
         raise FileNotFoundError("No installed sounds for " + event)
 
     session = identifier(payload, "session_id", "thread-id", "thread_id", "conversation_id")
     turn = identifier(payload, "turn_id", "turn-id")
+    request = identifier(payload, "tool_use_id", "request_id")
+    key = None
+    if session and request:
+        key = json.dumps([turn, request])
+        lifetime = 86400
+    elif session and turn and tool and "tool_input" in payload:
+        # PermissionRequest may omit a call ID. Suppress only an immediate duplicate
+        # of the same request. Store a digest instead of the command or questions.
+        content = json.dumps([turn, tool, payload["tool_input"]], sort_keys=True)
+        key = hashlib.sha256(content.encode()).hexdigest()
+        lifetime = 3
+
     DATABASE.parent.mkdir(exist_ok=True)
     with closing(sqlite3.connect(str(DATABASE), timeout=1.5)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -86,32 +68,15 @@ def dispatch(event, payload):
         now = time.time()
         db.execute("DELETE FROM cues WHERE played < ?", (now - 86400,))
 
-        def recent(kind, key, seconds):
-            return db.execute(
-                "SELECT 1 FROM cues WHERE session=? AND kind=? AND turn=? AND played>?",
-                (session, kind, key, now - seconds),
-            ).fetchone() is not None
-
-        def record(kind, key=""):
+        if key is not None:
+            prior = db.execute(
+                "SELECT played FROM cues WHERE session=? AND kind=? AND turn=?",
+                (session, event, key),
+            ).fetchone()
+            if prior and prior[0] > now - lifetime:
+                return
             db.execute("INSERT OR REPLACE INTO cues VALUES (?, ?, ?, ?)",
-                       (session, kind, key, now))
-
-        if event == "Stop":
-            if turn and (recent("turn", turn, 86400) or recent("unidentified", "", 5)):
-                record("turn", turn)
-                db.execute("DELETE FROM cues WHERE session=? AND kind='unidentified'", (session,))
-                return
-            if not turn and recent("stop", "", 5):
-                return
-            record("turn" if turn else "unidentified", turn)
-            record("stop")
-        elif event == "UserPromptSubmit":
-            db.execute("DELETE FROM cues WHERE session=? AND kind IN ('stop', 'unidentified')",
-                       (session,))
-
-        if not failure and EVENTS[event] == WORK and recent("activity", "", 8):
-            return
-        record("activity")
+                       (session, event, key, now))
 
         history = dict(db.execute("SELECT clip, last_play FROM rotation"))
         least_recent = min(history.get(name, 0) for name in candidates)
@@ -127,9 +92,9 @@ def dispatch(event, payload):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group(required=True)
-    actions.add_argument("event", nargs="?", choices=tuple(EVENTS))
+    actions.add_argument("event", nargs="?", help="Codex hook event name")
     actions.add_argument("--list", action="store_true", help="list the twelve clip filenames")
-    actions.add_argument("--preview", nargs="?", const=START[0], choices=ALL_CLIPS,
+    actions.add_argument("--preview", nargs="?", const="ura.mp3", choices=ALL_CLIPS,
                          metavar="CLIP.mp3", help="play one clip without changing hook history")
     args = parser.parse_args()
     if args.list:
@@ -141,6 +106,9 @@ def main():
         except OSError as error:
             print("Usagi preview:", error, file=sys.stderr)
             return 1
+
+    if args.event not in EVENTS:
+        return 0  # Old hook registrations may still be draining after an upgrade.
 
     try:
         payload = json.load(sys.stdin)
