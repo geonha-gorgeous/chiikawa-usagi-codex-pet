@@ -105,7 +105,7 @@ def build_replay():
         return binary.read_bytes()
 
 
-def assets(folder, audio, keep_birthday):
+def assets(folder, audio):
     paths = {PET / n: ROOT / "pet/usagi" / n for n in ("pet.json", "spritesheet.webp")}
     if not audio:
         return paths, []
@@ -132,10 +132,8 @@ def assets(folder, audio, keep_birthday):
             if subprocess.run(["/usr/bin/afinfo", str(birthday)], capture_output=True).returncode:
                 raise ValueError(f"macOS could not read this audio file: {birthday}")
             paths[BIRTHDAY] = birthday
-    events = list(runtime["EVENTS"])
-    if BIRTHDAY not in paths and not keep_birthday:
-        events.remove(runtime["PROMPT_EVENT"])
-    return paths, events
+    # UserPromptSubmit pairs a user turn with Stop even without the optional WAV.
+    return paths, list(runtime["EVENTS"])
 
 
 def read_hooks(home):
@@ -215,7 +213,7 @@ def run(home, uninstall, folder, replay=False):
     had_audio = old.get("audio", False)
     audio = not uninstall and (folder is not None or had_audio)
     keep_birthday = audio and old.get("birthday", False) and target(home, BIRTHDAY).is_file()
-    desired, events = ({}, []) if uninstall else assets(folder, audio, keep_birthday)
+    desired, events = ({}, []) if uninstall else assets(folder, audio)
     if replay:
         if BIRTHDAY not in desired and not keep_birthday:
             raise ValueError(f"--replay requires --sounds DIR with {BIRTHDAY.name} or an installed birthday cue.")

@@ -22,7 +22,7 @@ class SoundHooksTest(unittest.TestCase):
         pack = Path(temp.name).resolve() / "chiikawa-usagi"
         root = pack / "sounds"
         root.mkdir(parents=True)
-        for name in usagi.ATTENTION:
+        for name in (*usagi.ATTENTION, usagi.COMPLETION):
             (root / name).touch()
         settings = patch.multiple(usagi, PACK=pack, SOUNDS=root, DATABASE=pack / "state" / "cues.sqlite3")
         settings.start()
@@ -86,18 +86,102 @@ class SoundHooksTest(unittest.TestCase):
                          [(usagi.PROMPT_ALT, "0.324"), (usagi.PROMPT_ALT, "0.45"),
                           (usagi.BIRTHDAY, "0.45")])
 
-    def test_child_and_stop_do_not_advance_or_play_the_prompt_pair(self):
+    def test_stop_and_notify_share_one_completion_without_birthday_audio(self):
+        self.assertIn("Stop", usagi.EVENTS)
+        prompt = {"session_id": "s", "turn_id": "t", "prompt": "private-test"}
+        notify = {"thread-id": "s", "turn-id": "t", "agent_sounds_source": "notify",
+                  "type": "agent-turn-complete"}
+        stop = {"session_id": "s", "turn_id": "t"}
+        usagi.dispatch("Stop", stop)
+        usagi.dispatch("UserPromptSubmit", prompt)
+        self.play.assert_not_called()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda p: usagi.dispatch("Stop", p), [stop, notify] * 4))
+        usagi.dispatch("UserPromptSubmit", prompt.copy())
+        usagi.dispatch("Stop", notify)
+        self.play.assert_called_once()
+        self.assertEqual(self.play.call_args.args[0],
+                         [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / "unayaha.mp3")])
+        self.assertNotIn(b"private-test", usagi.DATABASE.read_bytes())
+
+    def test_completions_follow_the_latest_prompt_and_leave_attention_rotation_alone(self):
         (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        prompt = {"session_id": "s", "turn_id": "first", "prompt": "question"}
+        usagi.dispatch("UserPromptSubmit", prompt)
+        usagi.dispatch("UserPromptSubmit", dict(prompt, turn_id="second"))
+        usagi.dispatch("Stop", {"thread-id": "s", "turn-id": "first"})
+        usagi.dispatch("Stop", {"thread-id": "wrong", "turn-id": "second"})
+        self.assertEqual(self.play.call_count, 2)
+        usagi.dispatch("Stop", {"thread-id": "s", "turn-id": "second",
+                                "agent_sounds_source": "notify", "event": "agent-turn-complete"})
+        usagi.dispatch("UserPromptSubmit", dict(prompt, turn_id="second", prompt="follow-up"))
+        usagi.dispatch("Stop", {"session_id": "s", "turn_id": "second", "stop_hook_active": True})
+        self.assertEqual([Path(call.args[0][-1]).name for call in self.play.call_args_list],
+                         [usagi.PROMPT_ALT, usagi.BIRTHDAY, usagi.COMPLETION,
+                          usagi.PROMPT_ALT, usagi.COMPLETION])
+        with sqlite3.connect(usagi.DATABASE) as db:
+            self.assertFalse(db.execute("SELECT * FROM rotation").fetchall())
+        db.close()
+
+    def test_completion_requires_session_and_matches_missing_turn_by_session(self):
+        usagi.dispatch("UserPromptSubmit", {"turn_id": "t"})
+        usagi.dispatch("Stop", {"turn_id": "t"})
+        usagi.dispatch("Stop", {"session_id": "other", "turn_id": "t"})
+        usagi.dispatch("UserPromptSubmit", {"thread_id": "s"})
+        usagi.dispatch("UserPromptSubmit", {"session_id": "other", "turn-id": "b"})
+        usagi.dispatch("Stop", {"turn_id": "b"})
+        self.play.assert_not_called()
+        usagi.dispatch("Stop", {"conversation_id": "other"})
+        usagi.dispatch("Stop", {"thread-id": "s", "turn-id": "t"})
+        self.assertEqual(self.play.call_count, 2)
+
+    def test_subagents_and_unsuccessful_stops_do_not_consume_main_completion(self):
         main = {"session_id": "s", "turn_id": "t"}
-        for child in ({"agent_id": "child"}, {"agent_type": "helper"}, {"subagent_id": "c"},
-                      {"is_subagent": True}, {"source": "subagent"}, {"hook_event_name": "SubagentStop"}):
-            usagi.dispatch(usagi.PROMPT_EVENT, {**main, **child})
-        usagi.dispatch(usagi.PROMPT_EVENT, main)
+        children = [{"agent_type": "worker"}, {"agent_id": "child"}, {"subagent_id": "child"},
+                    {"is_subagent": True}, {"source": "subagent"}, {"hook_event_name": "SubagentStop"}]
+        for child in children:
+            usagi.dispatch("UserPromptSubmit", {**main, **child})
         usagi.dispatch("Stop", main)
+        self.play.assert_not_called()
+        usagi.dispatch("UserPromptSubmit", main)
         usagi.dispatch("SubagentStop", main)
-        usagi.dispatch(usagi.PROMPT_EVENT, dict(main, turn_id="t2"))
-        self.assertEqual([Path(c.args[0][-1]).name for c in self.play.call_args_list],
-                         [usagi.PROMPT_ALT, usagi.BIRTHDAY])
+        rejected = children + [{"success": False}, {"error": "timeout"},
+                               {"agent_sounds_source": "notify", "type": "other"}]
+        rejected += [{flag: True} for flag in ("is_error", "aborted", "canceled", "cancelled", "interrupted")]
+        rejected += [{"status": s} for s in ("failed", "error", "canceled", "cancelled",
+                                             "interrupted", "aborted")]
+        for bad in rejected:
+            usagi.dispatch("Stop", {**main, **bad})
+        self.play.assert_not_called()
+        usagi.dispatch("Stop", main)
+        self.play.assert_called_once()
+
+    def test_missing_completion_clip_or_failed_launch_can_be_retried(self):
+        payload = {"session_id": "s", "turn_id": "t"}
+        usagi.dispatch("UserPromptSubmit", payload)
+        clip = usagi.SOUNDS / usagi.COMPLETION
+        clip.unlink()
+        usagi.dispatch("Stop", payload)
+        self.play.assert_not_called()
+        clip.touch()
+        self.play.side_effect = OSError("player unavailable")
+        with self.assertRaises(OSError):
+            usagi.dispatch("Stop", payload)
+        self.play.reset_mock(side_effect=True)
+        usagi.dispatch("Stop", payload)
+        usagi.dispatch("Stop", payload)
+        self.play.assert_called_once()
+
+    def test_birthday_launch_failure_does_not_drop_completion(self):
+        (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        payload = {"session_id": "s", "turn_id": "t"}
+        self.play.side_effect = OSError("player unavailable")
+        with self.assertRaises(OSError):
+            usagi.dispatch("UserPromptSubmit", payload)
+        self.play.reset_mock(side_effect=True)
+        usagi.dispatch("Stop", payload)
+        self.play.assert_called_once()
+        self.assertEqual(Path(self.play.call_args.args[0][-1]).name, usagi.COMPLETION)
 
     def replay_files(self, protocol=None):
         (usagi.SOUNDS / usagi.BIRTHDAY).touch()
