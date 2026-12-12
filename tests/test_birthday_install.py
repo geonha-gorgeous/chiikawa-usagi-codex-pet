@@ -70,6 +70,89 @@ class BirthdayInstallTest(unittest.TestCase):
         self.assertEqual(self.installed.read_bytes(), b"local edit")
         self.assertEqual(self.prompts(), [self.external])
 
+    @patch.object(installer, "build_replay", return_value=b"helper")
+    def test_replay_requires_birthday_sound_and_explicit_opt_in(self, build):
+        for source in (None, self.source):
+            with self.assertRaisesRegex(ValueError, "birthday-spell-v2.wav"):
+                installer.run(self.home, False, source, replay=True)
+        self.assertFalse((self.home / installer.MANIFEST).exists())
+        self.wav.write_bytes(b"birthday")
+        installer.run(self.home, False, self.source)
+        build.assert_not_called()
+        helper = self.home / installer.REPLAY
+        self.assertFalse(helper.exists())
+        self.assertNotIn("replay_protocol", json.loads((self.home / installer.MANIFEST).read_text()))
+        installer.run(self.home, False, None, replay=True)
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o700)
+        installer.run(self.home, False, None)
+        installer.run(self.home, False, self.source)
+        build.assert_called_once()
+        record = json.loads((self.home / installer.MANIFEST).read_text())
+        self.assertEqual(record["replay_protocol"], 2)
+        self.assertEqual(record["files"][str(installer.REPLAY)], installer.digest(helper.read_bytes()))
+        self.assertEqual(len(self.prompts()), 2)
+        helper.chmod(0o600)
+        installer.run(self.home, False, None, replay=True)
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o700)
+        installer.run(self.home, True, None)
+        self.assertFalse(helper.exists())
+        self.assertEqual(self.prompts(), [self.external])
+
+    @patch.object(installer, "build_replay", return_value=b"helper")
+    def test_replay_protocol_does_not_change_until_the_helper_is_rebuilt(self, build):
+        self.wav.write_bytes(b"birthday")
+        installer.run(self.home, False, self.source, replay=True)
+        manifest = self.home / installer.MANIFEST
+        helper = self.home / installer.REPLAY
+        record = json.loads(manifest.read_text())
+        del record["replay_protocol"]  # Simulate an installation from before synchronized audio.
+        manifest.write_text(json.dumps(record))
+        build.return_value = b"new helper"
+        installer.run(self.home, False, None)
+        self.assertEqual(json.loads(manifest.read_text())["replay_protocol"], 1)
+        self.assertEqual(helper.read_bytes(), b"helper")
+        build.assert_called_once()
+        installer.run(self.home, False, None, replay=True)
+        self.assertEqual(json.loads(manifest.read_text())["replay_protocol"], 2)
+        self.assertEqual(helper.read_bytes(), b"new helper")
+        helper.unlink()
+        installer.run(self.home, False, None)
+        self.assertNotIn("replay_protocol", json.loads(manifest.read_text()))
+
+    @patch.object(installer, "build_replay", return_value=b"helper")
+    def test_replay_install_preserves_changes_and_rolls_back_file_mode(self, build):
+        self.wav.write_bytes(b"birthday")
+        helper = self.home / installer.REPLAY
+        installer.run(self.home, False, self.source, replay=True)
+        original = installer.replace
+
+        def fail_manifest(path, data, mode=None):
+            if path == self.home / installer.MANIFEST:
+                raise OSError("manifest unwritable")
+            original(path, data, mode)
+
+        helper.chmod(0o600)
+        build.return_value = b"updated"
+        with patch.object(installer, "replace", side_effect=fail_manifest):
+            with self.assertRaisesRegex(OSError, "manifest unwritable"):
+                installer.run(self.home, False, None, replay=True)
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(helper.read_bytes(), b"helper")
+        helper.write_bytes(b"local edit")
+        with self.assertRaisesRegex(ValueError, "Locally modified"):
+            installer.run(self.home, False, None, replay=True)
+        installer.run(self.home, True, None)
+        self.assertEqual(helper.read_bytes(), b"local edit")
+
+    def test_failed_replay_build_leaves_hooks_and_assets_alone(self):
+        self.wav.write_bytes(b"birthday")
+        with patch.object(installer, "build_replay", side_effect=ValueError("swiftc failed")):
+            with self.assertRaisesRegex(ValueError, "swiftc failed"):
+                installer.run(self.home, False, self.source, replay=True)
+        self.assertEqual(self.prompts(), [self.external])
+        self.assertFalse(self.installed.exists())
+        self.assertFalse((self.home / installer.REPLAY).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

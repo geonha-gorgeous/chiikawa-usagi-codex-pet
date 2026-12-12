@@ -1,4 +1,6 @@
 import importlib.util
+import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sqlite3
@@ -17,10 +19,12 @@ class SoundHooksTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        pack = Path(temp.name).resolve() / "chiikawa-usagi"
+        root = pack / "sounds"
+        root.mkdir(parents=True)
         for name in usagi.ATTENTION:
             (root / name).touch()
-        settings = patch.multiple(usagi, SOUNDS=root, DATABASE=root / "state" / "cues.sqlite3")
+        settings = patch.multiple(usagi, PACK=pack, SOUNDS=root, DATABASE=pack / "state" / "cues.sqlite3")
         settings.start()
         self.addCleanup(settings.stop)
         player = patch.object(usagi.subprocess, "Popen")
@@ -34,24 +38,166 @@ class SoundHooksTest(unittest.TestCase):
                                    "tool_response": {"exit_code": 1}})
         self.play.assert_not_called()
 
-    def test_prompt_plays_only_the_birthday_file_once_per_turn(self):
+    def test_prompt_alternates_once_per_distinct_submission(self):
         (usagi.SOUNDS / usagi.BIRTHDAY).touch()
         prompt = {"session_id": "s", "turn_id": "t", "prompt": "example"}
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda _: usagi.dispatch("UserPromptSubmit", prompt), range(8)))
         self.play.assert_called_once()
-        usagi.dispatch("UserPromptSubmit", dict(prompt, prompt="duplicate"))
+        usagi.dispatch("UserPromptSubmit", prompt.copy())
         usagi.dispatch("UserPromptSubmit", dict(prompt, turn_id="t2"))
         usagi.dispatch("UserPromptSubmit", dict(prompt, session_id="other"))
-        for event in ("SessionStart", "PreModelRequest", "SubagentStart", "Stop"):
+        for event in ("SessionStart", "PreModelRequest", "SubagentStart", "SubagentStop"):
             usagi.dispatch(event, prompt)
         self.assertEqual(self.play.call_count, 3)
-        for call in self.play.call_args_list:
-            self.assertEqual(call.args[0], [usagi.PLAYER, "-v", "0.45",
-                                           str(usagi.SOUNDS / "birthday-spell-v2.wav")])
+        self.assertEqual([c.args[0] for c in self.play.call_args_list], [
+            [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / "puriyaha.mp3")],
+            [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / "birthday-spell-v2.wav")],
+            [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / "puriyaha.mp3")],
+        ])
         with sqlite3.connect(usagi.DATABASE) as db:
             self.assertFalse(db.execute("SELECT * FROM rotation").fetchall())
         db.close()
+
+    def test_prompt_missing_alternate_and_recovery(self):
+        (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        (usagi.SOUNDS / usagi.PROMPT_ALT).unlink()
+        for turn in ("one", "two"):
+            usagi.dispatch(usagi.PROMPT_EVENT, {"turn_id": turn})
+        (usagi.SOUNDS / usagi.PROMPT_ALT).touch()
+        usagi.dispatch(usagi.PROMPT_EVENT, {"turn_id": "three"})
+        self.assertEqual([Path(c.args[0][-1]).name for c in self.play.call_args_list],
+                         [usagi.BIRTHDAY, usagi.BIRTHDAY, usagi.PROMPT_ALT])
+
+    def test_prompt_launch_retry_and_attention_gain(self):
+        (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        payload = {"session_id": "s", "turn_id": "first"}
+        self.play.side_effect = OSError("no player")
+        with self.assertRaises(OSError):
+            usagi.dispatch(usagi.PROMPT_EVENT, payload)
+        self.play.reset_mock(side_effect=True)
+        usagi.dispatch(usagi.PROMPT_EVENT, payload)
+        for clip in usagi.ATTENTION:
+            if clip != usagi.PROMPT_ALT:
+                (usagi.SOUNDS / clip).unlink()
+        usagi.dispatch("PermissionRequest", dict(payload, request_id="permission"))
+        usagi.dispatch(usagi.PROMPT_EVENT, dict(payload, turn_id="second"))
+        self.assertEqual([(Path(c.args[0][-1]).name, c.args[0][-2]) for c in self.play.call_args_list],
+                         [(usagi.PROMPT_ALT, "0.324"), (usagi.PROMPT_ALT, "0.45"),
+                          (usagi.BIRTHDAY, "0.45")])
+
+    def test_child_and_stop_do_not_advance_or_play_the_prompt_pair(self):
+        (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        main = {"session_id": "s", "turn_id": "t"}
+        for child in ({"agent_id": "child"}, {"agent_type": "helper"}, {"subagent_id": "c"},
+                      {"is_subagent": True}, {"source": "subagent"}, {"hook_event_name": "SubagentStop"}):
+            usagi.dispatch(usagi.PROMPT_EVENT, {**main, **child})
+        usagi.dispatch(usagi.PROMPT_EVENT, main)
+        usagi.dispatch("Stop", main)
+        usagi.dispatch("SubagentStop", main)
+        usagi.dispatch(usagi.PROMPT_EVENT, dict(main, turn_id="t2"))
+        self.assertEqual([Path(c.args[0][-1]).name for c in self.play.call_args_list],
+                         [usagi.PROMPT_ALT, usagi.BIRTHDAY])
+
+    def replay_files(self, protocol=None):
+        (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        helper = usagi.PACK / "usagi-replay"
+        helper.write_bytes(b"helper")
+        helper.chmod(0o700)
+        digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+        record = {"files": {"chiikawa-usagi/usagi-replay": digest}}
+        if protocol is not None:
+            record["replay_protocol"] = protocol
+        (usagi.PACK / "install.json").write_text(json.dumps(record))
+        atlas = usagi.PACK.parent / "pets/usagi/spritesheet.webp"
+        atlas.parent.mkdir(parents=True)
+        atlas.touch()
+        return helper, atlas
+
+    def test_synchronized_replay_owns_audio_once_per_prompt(self):
+        helper, atlas = self.replay_files(protocol=2)
+        prompt = {"session_id": "s", "turn_id": "t", "prompt": "private"}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: usagi.dispatch("UserPromptSubmit", prompt), range(8)))
+        usagi.dispatch("UserPromptSubmit", dict(prompt, prompt="follow-up"))
+        usagi.dispatch("PermissionRequest", prompt)
+        command = [str(helper), str(atlas), str(usagi.SOUNDS / usagi.BIRTHDAY), "0.45"]
+        self.assertTrue(all(Path(arg).is_absolute() for arg in command[:3]))
+        calls = self.play.call_args_list
+        alternate = [str(helper), str(atlas), str(usagi.SOUNDS / usagi.PROMPT_ALT), "0.324"]
+        self.assertEqual([c.args[0] for c in calls[:2]], [alternate, command])
+        self.assertEqual([c.args[0][0] for c in calls[2:]], [usagi.PLAYER])
+
+    def test_synchronized_replay_falls_back_once_on_launch_or_verification_failure(self):
+        helper, _ = self.replay_files(protocol=2)
+        prompt = {"session_id": "s", "turn_id": "t"}
+        self.play.side_effect = [OSError("launch failed"), None, None, None]
+        usagi.dispatch("UserPromptSubmit", prompt)
+        usagi.dispatch("UserPromptSubmit", prompt)
+        helper.write_bytes(b"modified")
+        usagi.dispatch("UserPromptSubmit", dict(prompt, turn_id="t2"))
+        helper.unlink()
+        usagi.dispatch("UserPromptSubmit", dict(prompt, turn_id="t3"))
+        audio = [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / usagi.BIRTHDAY)]
+        calls = self.play.call_args_list
+        self.assertEqual(calls[0].args[0][0], str(helper))
+        alternate = [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / usagi.PROMPT_ALT)]
+        self.assertEqual([c.args[0] for c in calls[1:]], [alternate, audio, alternate])
+
+    def test_preview_with_synchronized_replay_is_audio_only(self):
+        self.replay_files(protocol=2)
+        with patch.object(usagi.sys, "argv", ["usagi.py", "--preview", usagi.BIRTHDAY]), \
+                patch.object(usagi.subprocess, "run") as preview:
+            preview.return_value.returncode = 0
+            self.assertEqual(usagi.main(), 0)
+        preview.assert_called_once_with(
+            [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / usagi.BIRTHDAY)])
+        self.play.assert_not_called()
+
+    def test_legacy_replay_once_per_distinct_prompt_with_separate_audio(self):
+        helper, atlas = self.replay_files()
+        first = {"session_id": "s", "turn_id": "t", "prompt": "private"}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: usagi.dispatch("UserPromptSubmit", first), range(8)))
+        usagi.dispatch("UserPromptSubmit", dict(first, prompt="follow-up"))
+        usagi.dispatch("PermissionRequest", first)
+        calls = self.play.call_args_list
+        self.assertEqual([c.args[0][0] for c in calls],
+                         [usagi.PLAYER, str(helper), usagi.PLAYER, str(helper), usagi.PLAYER])
+        for call in calls[1::2]:
+            self.assertEqual(call.args[0], [str(helper), str(atlas)])
+            self.assertTrue(call.kwargs["start_new_session"])
+            for stream in ("stdin", "stdout", "stderr"):
+                self.assertEqual(call.kwargs[stream], usagi.subprocess.DEVNULL)
+
+    def test_failed_or_modified_replay_does_not_retry_or_suppress_sound(self):
+        helper, _ = self.replay_files(protocol=1)
+        first = {"session_id": "s", "turn_id": "t"}
+        self.play.side_effect = [None, OSError("replay unavailable"), None, None]
+        usagi.dispatch("UserPromptSubmit", first)
+        usagi.dispatch("UserPromptSubmit", first)
+        helper.write_bytes(b"edited")
+        usagi.dispatch("UserPromptSubmit", dict(first, turn_id="t2"))
+        helper.write_bytes(b"helper")
+        (usagi.PACK / "install.json").unlink()
+        usagi.dispatch("UserPromptSubmit", dict(first, turn_id="t3"))
+        self.assertEqual([c.args[0][0] for c in self.play.call_args_list],
+                         [usagi.PLAYER, str(helper), usagi.PLAYER, usagi.PLAYER])
+
+    def test_distinct_follow_ups_in_a_running_turn_are_not_duplicates(self):
+        (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        first = {"session_id": "s", "turn_id": "t", "prompt": "private-first"}
+        second = dict(first, prompt="private-follow-up")
+        with patch.object(usagi.time, "time", side_effect=[1000, 1000.1, 1000.2, 1001, 1041]):
+            usagi.dispatch("UserPromptSubmit", first)
+            usagi.dispatch("UserPromptSubmit", second)
+            self.assertEqual(self.play.call_count, 2)
+            usagi.dispatch("UserPromptSubmit", first)
+            usagi.dispatch("UserPromptSubmit", second)
+            self.assertEqual(self.play.call_count, 2)
+            usagi.dispatch("UserPromptSubmit", first)
+        self.assertEqual(self.play.call_count, 3)
+        self.assertNotIn(b"private-", usagi.DATABASE.read_bytes())
 
     def test_prompt_without_turn_id_hashes_text_for_short_deduplication(self):
         (usagi.SOUNDS / usagi.BIRTHDAY).touch()
