@@ -22,7 +22,9 @@ python3 install.py
 
 ## 음성 알림 설치
 
-개인적으로 사용할 MP3 12개를 한 폴더에 모읍니다. 아래 명령은 그 폴더 이름이 `~/Downloads/usagi-sounds`일 때의 예시입니다. 원본 다운로드 파일명과 설치용 파일명을 모두 인식합니다. 공개 저장소에는 녹음의 출처와 설치 도구를 담았습니다. [음원 12개와 파일명 목록](CREDITS.md#음성)
+개인적으로 사용할 [MP3 12개](CREDITS.md#음성)를 한 폴더에 모읍니다. 원본 다운로드 파일명과 설치용 파일명을 모두 인식합니다. 메시지를 보낼 때 생일요정의 주문도 들으려면 [생일요정 음성 추가](#생일요정-음성-추가)를 먼저 따라 하세요. 공개 저장소에는 녹음 파일을 포함하지 않습니다.
+
+음원 폴더가 `~/Downloads/usagi-sounds`라면 다음 명령을 실행합니다.
 
 ```sh
 python3 install.py --sounds "$HOME/Downloads/usagi-sounds"
@@ -38,7 +40,27 @@ python3 install.py --sounds "$HOME/Downloads/usagi-sounds"
 python3 "${CODEX_HOME:-$HOME/.codex}/chiikawa-usagi/usagi.py" --preview sniff.mp3
 ```
 
-### 배경음을 줄여서 설치하려면
+### 생일요정 음성 추가
+
+[Usagi birthday spell](https://www.myinstants.com/en/instant/usagi-birthday-spell-28735/)에서 받은 원본 `usagi-birthday-spell.mp3`를 다운로드 폴더에 둡니다. FFmpeg와 NumPy 1.20 이상이 설치된 환경에서 아래 명령을 실행합니다. 보정 도구가 원본을 확인한 뒤 배경 노래와 잔향을 줄인 3.59초짜리 WAV를 만듭니다.
+
+```sh
+python3 tools/prepare_birthday.py "$HOME/Downloads/usagi-birthday-spell.mp3" "$HOME/Downloads/usagi-sounds/birthday-spell-v2.wav"
+```
+
+이미 보정한 WAV가 있으면 위 단계를 건너뜁니다. MP3 12개와 `birthday-spell-v2.wav`를 같은 폴더에 넣고 설치하거나 갱신합니다. 아래 절차로 MP3를 먼저 정리했다면 WAV 출력 폴더와 설치 경로를 모두 `usagi-clean`으로 바꿉니다.
+
+```sh
+python3 install.py --sounds "$HOME/Downloads/usagi-sounds"
+```
+
+설치 후 주문만 들어보려면 다음 명령을 실행합니다.
+
+```sh
+python3 "${CODEX_HOME:-$HOME/.codex}/chiikawa-usagi/usagi.py" --preview birthday-spell-v2.wav
+```
+
+### MP3 12개의 배경음을 줄여서 설치하려면
 
 위의 설치 명령은 준비한 MP3를 그대로 사용합니다. 출처 표에 적힌 원본 녹음으로 시작한다면 아래 순서로 배경음을 줄인 후 설치할 수 있습니다. ‘브르르’는 짧은 기합의 앞뒤를 다듬고, ‘킁킁’은 음악이 깔린 장면에서 숨소리를 골라냅니다. 이미 정리한 파일은 그대로 설치하면 됩니다.
 
@@ -53,7 +75,11 @@ python3 install.py --sounds "$HOME/Downloads/usagi-clean"
 
 ## 어떤 소리가 나나요?
 
-Codex가 작업 권한을 요청하거나 입력 도구로 질문을 띄울 때 우사기가 한 번 울립니다. 세 가지 목소리를 번갈아 쓰며, 같은 요청이 중복 전달되면 한 번만 재생합니다. 채팅 시작, 일반 작업과 재시도, 답변 완료는 무음입니다. 설치한 음원 12개는 모두 `--preview`로 개별 재생할 수 있습니다.
+생일요정 음성을 설치하면 메시지를 보낼 때 ‘우루우라, 하잇, 야하’가 나옵니다. 우사기가 지팡이를 여러 번 휘둘러도 주문은 한 번만 들립니다. [메시지 전송 이벤트](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)를 기준으로 재생하므로 펫을 숨겨도 소리가 날 수 있습니다.
+
+Codex가 작업 권한을 요청하거나 입력 도구로 질문을 띄울 때는 별도의 알림이 울립니다. 같은 요청이 여러 번 들어와도 한 번만 울립니다. 일반 작업과 재시도, 답변 완료는 무음입니다.
+
+우야이하, 우라, 허, 푸리야하를 무작위 순서로 한 번씩 재생합니다. 네 가지 소리가 다 나오면 순서를 다시 섞고, 같은 소리가 연달아 나오지 않게 합니다. 우라 차례에는 일반 버전과 고음 버전을 번갈아 씁니다. 설치한 음원 12개는 모두 `--preview`로 개별 재생할 수 있습니다.
 
 ## 설치 위치와 제거
 

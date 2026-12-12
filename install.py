@@ -20,6 +20,7 @@ PACK = Path("chiikawa-usagi")
 PET = Path("pets/usagi")
 MANIFEST = PACK / "install.json"
 HOOKS = Path("hooks.json")
+BIRTHDAY = PACK / "sounds" / "birthday-spell-v2.wav"
 
 
 def encoded(value):
@@ -86,7 +87,7 @@ def apply(home, changes, expected):
         raise
 
 
-def assets(folder, audio):
+def assets(folder, audio, keep_birthday):
     paths = {PET / n: ROOT / "pet/usagi" / n for n in ("pet.json", "spritesheet.webp")}
     if not audio:
         return paths, []
@@ -96,7 +97,7 @@ def assets(folder, audio):
     if folder is not None:
         aliases = {v: k for k, v in json.loads((ROOT / "tools/sound-filenames.json").read_text()).items()}
         missing = []
-        for name in runtime["ALL_CLIPS"]:
+        for name in runtime["REQUIRED_CLIPS"]:
             source = folder / name
             if not source.is_file() and name in aliases:
                 source = folder / aliases[name]
@@ -108,7 +109,15 @@ def assets(folder, audio):
             paths[PACK / "sounds" / name] = source
         if missing:
             raise ValueError("Missing audio files in " + str(folder) + ": " + ", ".join(missing))
-    return paths, list(runtime["EVENTS"])
+        birthday = folder / runtime["BIRTHDAY"]
+        if birthday.is_file():
+            if subprocess.run(["/usr/bin/afinfo", str(birthday)], capture_output=True).returncode:
+                raise ValueError(f"macOS could not read this audio file: {birthday}")
+            paths[BIRTHDAY] = birthday
+    events = list(runtime["EVENTS"])
+    if BIRTHDAY not in paths and not keep_birthday:
+        events.remove(runtime["PROMPT_EVENT"])
+    return paths, events
 
 
 def read_hooks(home):
@@ -171,7 +180,7 @@ def edit_hooks(hooks, previous, requested, created_events):
 
 def owned_asset(name):
     p = Path(name)
-    return (p in {PET / "pet.json", PET / "spritesheet.webp", PACK / "usagi.py"} or
+    return (p in {PET / "pet.json", PET / "spritesheet.webp", PACK / "usagi.py", BIRTHDAY} or
             (p.parent == PACK / "sounds" and p.suffix == ".mp3"))
 
 
@@ -185,7 +194,8 @@ def run(home, uninstall, folder):
         return
     had_audio = old.get("audio", False)
     audio = not uninstall and (folder is not None or had_audio)
-    desired, events = ({}, []) if uninstall else assets(folder, audio)
+    keep_birthday = audio and old.get("birthday", False) and target(home, BIRTHDAY).is_file()
+    desired, events = ({}, []) if uninstall else assets(folder, audio, keep_birthday)
     changes = {}
     expected = {}
     previous_files = old.get("files", {})
@@ -196,7 +206,10 @@ def run(home, uninstall, folder):
         if not owned_asset(name):
             raise ValueError(f"Unexpected installer record: {name}")
         rel = Path(name)
-        if keep_audio and rel.parent == PACK / "sounds":
+        if rel == BIRTHDAY and rel not in desired and keep_birthday:
+            files[name] = checksum
+            continue
+        if keep_audio and rel.parent == PACK / "sounds" and rel != BIRTHDAY:
             files[name] = checksum
             continue
         current = read(target(home, rel))
@@ -217,7 +230,8 @@ def run(home, uninstall, folder):
         files[str(rel)] = digest(data)
         changes[rel] = data
 
-    record = {"version": 1, "files": files, "audio": audio}
+    record = {"version": 1, "files": files, "audio": audio,
+              "birthday": BIRTHDAY in desired or keep_birthday}
     if had_audio or audio:
         config, hooks, raw = read_hooks(home)
         original_config = encoded(config)
@@ -261,7 +275,8 @@ def run(home, uninstall, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--sounds", type=Path, metavar="DIR", help="import 12 local MP3 files and enable sound hooks")
+    mode.add_argument("--sounds", type=Path, metavar="DIR",
+                      help="import 12 MP3 files and optional birthday-spell-v2.wav")
     mode.add_argument("--uninstall", action="store_true", help="remove this installation")
     args = parser.parse_args()
     folder = args.sounds.expanduser().resolve() if args.sounds else None

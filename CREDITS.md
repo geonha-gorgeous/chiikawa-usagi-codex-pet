@@ -29,4 +29,6 @@
 
 개인 알림 팩에서는 클립마다 발성을 골라 배경음을 줄였습니다. ‘브르르’는 앞뒤 잡음을 잘라 기합 원음을 살렸고, ‘킁킁’은 숨소리가 들리는 구간을 남겼습니다. 음성 분리에는 Demucs와 MVSEP의 영화 음향 분리 모델을 사용했습니다. [Demucs](https://github.com/facebookresearch/demucs) · [MVSEP CDX23](https://github.com/ZFTurbo/MVSEP-CDX23-Cinematic-Sound-Demixing)
 
+생일요정 주문은 선택 음원입니다. [Usagi birthday spell](https://www.myinstants.com/en/instant/usagi-birthday-spell-28735/)의 `usagi-birthday-spell.mp3`를 [보정 도구](tools/prepare_birthday.py)로 처리하면 `birthday-spell-v2.wav`가 만들어집니다. 이 도구는 해당 녹음의 음높이와 발음 시점에 맞춰 배경 노래와 잔향을 줄입니다. [설치 방법](README.md#생일요정-음성-추가)
+
 Myinstants의 이용약관은 사이트 이용 범위를 개인적·비상업적 용도로 명시합니다. 이 프로젝트는 해당 음원을 다시 배포할 허락을 별도로 확인하지 못했습니다. [Myinstants 이용약관](https://www.myinstants.com/en/terms_of_use.html)

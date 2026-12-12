@@ -13,17 +13,32 @@ import sys
 import time
 
 
-ATTENTION = ("huh.mp3", "wuyayiha.mp3", "puriyaha.mp3")
-ALL_CLIPS = ("bryy.mp3", "fight.mp3", "haiyaha.mp3", "huh.mp3", "puriyaha.mp3",
-             "sniff.mp3", "unayaha.mp3", "ura.mp3", "wula-high.mp3", "wulala.mp3",
-             "wuyayiha.mp3", "yaha-long.mp3")
-EVENTS = ("PermissionRequest", "PreToolUse")
+VOICES = {
+    "huh": ("huh.mp3",),
+    "wuyayiha": ("wuyayiha.mp3",),
+    "puriyaha": ("puriyaha.mp3",),
+    "ura": ("wula-high.mp3", "ura.mp3"),
+}
+ATTENTION = tuple(clip for clips in VOICES.values() for clip in clips)
+# Match the two louder Ura recordings to the level of the other attention cues.
+CUE_GAIN = {"ura.mp3": 0.45, "wula-high.mp3": 0.78}
+BIRTHDAY = "birthday-spell-v2.wav"
+REQUIRED_CLIPS = ("bryy.mp3", "fight.mp3", "haiyaha.mp3", "huh.mp3", "puriyaha.mp3",
+                  "sniff.mp3", "unayaha.mp3", "ura.mp3", "wula-high.mp3", "wulala.mp3",
+                  "wuyayiha.mp3", "yaha-long.mp3")
+ALL_CLIPS = (*REQUIRED_CLIPS, BIRTHDAY)
+PROMPT_EVENT = "UserPromptSubmit"
+EVENTS = ("PermissionRequest", "PreToolUse", PROMPT_EVENT)
 QUESTION_TOOLS = {"request_user_input", "request_user_input_async"}
 PACK = Path(__file__).resolve().parent
 SOUNDS = PACK / "sounds"
 DATABASE = PACK / "state" / "cues.sqlite3"
 PLAYER = "/usr/bin/afplay"
-VOLUME = "0.45"
+VOLUME = 0.45
+
+
+def playback_volume(name):
+    return str(round(VOLUME * CUE_GAIN.get(name, 1), 6))
 
 
 def identifier(payload, *keys):
@@ -34,20 +49,46 @@ def identifier(payload, *keys):
     return ""
 
 
+def next_clip(db, available):
+    """Draw each voice once per round, alternating takes of the same voice."""
+    db.execute("CREATE TABLE IF NOT EXISTS voice_round (voice TEXT PRIMARY KEY)")
+    history = dict(db.execute("SELECT clip, last_play FROM rotation"))
+    played = {row[0] for row in db.execute("SELECT voice FROM voice_round")}
+    remaining = [voice for voice in available if voice not in played]
+    if not remaining:
+        db.execute("DELETE FROM voice_round")
+        remaining = list(available)
+    if history and len(remaining) > 1:
+        last = max(history, key=history.get)
+        remaining = [voice for voice in remaining if last not in VOICES[voice]]
+    voice = random.choice(remaining)
+    clips = available[voice]
+    name = min(clips, key=lambda clip: history.get(clip, 0))
+    db.execute("INSERT INTO voice_round VALUES (?)", (voice,))
+    db.execute("INSERT OR REPLACE INTO rotation VALUES (?, ?)",
+               (name, max(history.values(), default=0) + 1))
+    return name
+
+
 def dispatch(event, payload):
-    """Speak only for an approval or an explicit request for the user's input."""
+    """Play the birthday cue once per turn, independently of attention alerts."""
     tool = identifier(payload, "tool_name").removeprefix("functions.")
-    if event != "PermissionRequest" and not (event == "PreToolUse" and tool in QUESTION_TOOLS):
+    birthday = event == PROMPT_EVENT
+    if not birthday and event != "PermissionRequest" and not (event == "PreToolUse" and tool in QUESTION_TOOLS):
         return
-    candidates = [name for name in ATTENTION if (SOUNDS / name).is_file()]
-    if not candidates:
-        raise FileNotFoundError("No installed sounds for " + event)
 
     session = identifier(payload, "session_id", "thread-id", "thread_id", "conversation_id")
     turn = identifier(payload, "turn_id", "turn-id")
     request = identifier(payload, "tool_use_id", "request_id")
     key = None
-    if session and request:
+    if birthday:
+        if not (SOUNDS / BIRTHDAY).is_file() or not (session or turn or identifier(payload, "prompt")):
+            return
+        # Use the turn ID when available. Never write a prompt to the database.
+        fallback = "" if turn else identifier(payload, "prompt")
+        key = hashlib.sha256(json.dumps([turn, fallback]).encode()).hexdigest()
+        lifetime = 86400 if turn else 3
+    elif session and request:
         key = json.dumps([turn, request])
         lifetime = 86400
     elif session and turn and tool and "tool_input" in payload:
@@ -78,13 +119,17 @@ def dispatch(event, payload):
             db.execute("INSERT OR REPLACE INTO cues VALUES (?, ?, ?, ?)",
                        (session, event, key, now))
 
-        history = dict(db.execute("SELECT clip, last_play FROM rotation"))
-        least_recent = min(history.get(name, 0) for name in candidates)
-        name = random.choice([name for name in candidates if history.get(name, 0) == least_recent])
-        db.execute("INSERT OR REPLACE INTO rotation VALUES (?, ?)",
-                   (name, max(history.values(), default=0) + 1))
+        if birthday:
+            name = BIRTHDAY
+        else:
+            available = {voice: [n for n in clips if (SOUNDS / n).is_file()]
+                         for voice, clips in VOICES.items()}
+            available = {voice: clips for voice, clips in available.items() if clips}
+            if not available:
+                raise FileNotFoundError("No installed sounds for " + event)
+            name = next_clip(db, available)
         # A failed launch rolls back both the cooldown and the rotation entry.
-        subprocess.Popen([PLAYER, "-v", VOLUME, str(SOUNDS / name)],
+        subprocess.Popen([PLAYER, "-v", playback_volume(name), str(SOUNDS / name)],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -93,16 +138,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("event", nargs="?", help="Codex hook event name")
-    actions.add_argument("--list", action="store_true", help="list the twelve clip filenames")
+    actions.add_argument("--list", action="store_true", help="list installed clips")
     actions.add_argument("--preview", nargs="?", const="ura.mp3", choices=ALL_CLIPS,
-                         metavar="CLIP.mp3", help="play one clip without changing hook history")
+                         metavar="CLIP", help="play one clip without changing hook history")
     args = parser.parse_args()
     if args.list:
-        print("\n".join(ALL_CLIPS))
+        print("\n".join(name for name in ALL_CLIPS if (SOUNDS / name).is_file()))
         return 0
     if args.preview:
         try:
-            return subprocess.run([PLAYER, "-v", VOLUME, str(SOUNDS / args.preview)]).returncode
+            return subprocess.run([PLAYER, "-v", playback_volume(args.preview),
+                                   str(SOUNDS / args.preview)]).returncode
         except OSError as error:
             print("Usagi preview:", error, file=sys.stderr)
             return 1
