@@ -6,6 +6,8 @@
 
 이 Codex 펫은 비공식 팬 창작물입니다. 공식 캐릭터 그림과 에피소드 스틸을 참고해 ImageGen으로 새 그림을 만들었습니다. 달릴 때의 얼굴 각도는 55화, 귀가 얼굴 양옆으로 처지는 자세는 281화를 참고했습니다. 이 그림으로 기본 동작 9개와 포인터를 따라보는 16방향 자세를 구성했습니다. [캐릭터 소개](https://www.anime-chiikawa.jp/chara.html) · [55화 스틸](https://www.anime-chiikawa.jp/images/episodes/055.jpg) · [281화 스틸](https://www.anime-chiikawa.jp/images/episodes/281.jpg)
 
+생일요정이 지팡이를 세웠다가 내미는 동작은 영상 속 우사기의 자세를 참고해 새로 그렸습니다. [생일요정 우사기 참고 영상](https://www.youtube.com/shorts/fngkB2GbLrQ)
+
 ## 음성
 
 아래는 개인 알림 팩을 만들 때 사용한 Myinstants 게시물 12개입니다. 원본 파일명과 링크 제목은 각 게시물의 표기를 따랐습니다. 각 녹음의 방송 회차와 더빙 판본은 확인하지 못했습니다.
