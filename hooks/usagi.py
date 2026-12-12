@@ -25,12 +25,13 @@ ATTENTION = tuple(clip for clips in VOICES.values() for clip in clips)
 CUE_GAIN = {"ura.mp3": 0.45, "wula-high.mp3": 0.78}
 BIRTHDAY = "birthday-spell-v2.wav"
 PROMPT_ALT = "puriyaha.mp3"
+COMPLETION = "unayaha.mp3"
 REQUIRED_CLIPS = ("bryy.mp3", "fight.mp3", "haiyaha.mp3", "huh.mp3", "puriyaha.mp3",
                   "sniff.mp3", "unayaha.mp3", "ura.mp3", "wula-high.mp3", "wulala.mp3",
                   "wuyayiha.mp3", "yaha-long.mp3")
 ALL_CLIPS = (*REQUIRED_CLIPS, BIRTHDAY)
 PROMPT_EVENT = "UserPromptSubmit"
-EVENTS = ("PermissionRequest", "PreToolUse", PROMPT_EVENT)
+EVENTS = ("PermissionRequest", "PreToolUse", PROMPT_EVENT, "Stop")
 QUESTION_TOOLS = {"request_user_input", "request_user_input_async"}
 PACK = Path(__file__).resolve().parent
 SOUNDS = PACK / "sounds"
@@ -110,11 +111,24 @@ def is_subagent(payload):
             or payload.get("hook_event_name") == "SubagentStop")
 
 
+def completed_normally(payload):
+    # The optional notify adapter forwards its payload as a Stop.
+    if (payload.get("agent_sounds_source") == "notify"
+            and identifier(payload, "type", "event") != "agent-turn-complete"):
+        return False
+    unsuccessful = ("failed", "error", "canceled", "cancelled", "interrupted", "aborted")
+    return (payload.get("success") is not False
+            and not payload.get("error")
+            and not any(payload.get(flag) is True for flag in ("is_error", *unsuccessful))
+            and identifier(payload, "status").strip().lower() not in unsuccessful)
+
+
 def dispatch(event, payload):
-    """Keep prompt and attention rotations independent."""
+    """Keep submission, completion and attention alerts independent."""
     tool = identifier(payload, "tool_name").removeprefix("functions.")
     birthday = event == PROMPT_EVENT
-    if birthday:
+    completion = event == "Stop"
+    if birthday or completion:
         if is_subagent(payload):
             return
     elif event != "PermissionRequest" and not (event == "PreToolUse" and tool in QUESTION_TOOLS):
@@ -124,8 +138,11 @@ def dispatch(event, payload):
     turn = identifier(payload, "turn_id", "turn-id")
     request = identifier(payload, "tool_use_id", "request_id")
     key = None
-    if birthday:
-        if not (SOUNDS / BIRTHDAY).is_file() or not (session or turn or identifier(payload, "prompt")):
+    if completion:
+        if not session or not completed_normally(payload) or not (SOUNDS / COMPLETION).is_file():
+            return
+    elif birthday:
+        if not (session or turn or identifier(payload, "prompt")):
             return
         # A follow-up prompt can share the active turn ID. Only suppress immediate
         # repeats of the same submission. Never write prompt text to the database.
@@ -163,7 +180,22 @@ def dispatch(event, payload):
             db.execute("INSERT OR REPLACE INTO cues VALUES (?, ?, ?, ?)",
                        (session, event, key, now))
 
-        if birthday:
+        token = hashlib.sha256(turn.encode()).hexdigest() if turn else ""
+        if completion:
+            # Stop and notify race for the same entry. Match on session alone
+            # only if one of the two events has no turn ID.
+            claimed = db.execute("""DELETE FROM cues WHERE session=? AND kind='pending-completion'
+                                    AND (turn='' OR ?='' OR turn=?)""", (session, token, token))
+            if not claimed.rowcount:
+                return
+            name = COMPLETION
+        elif birthday:
+            if session:
+                db.execute("DELETE FROM cues WHERE session=? AND kind='pending-completion'", (session,))
+                db.execute("INSERT INTO cues VALUES (?, 'pending-completion', ?, ?)",
+                           (session, token, now))
+            if not (SOUNDS / BIRTHDAY).is_file():
+                return
             # Only distinct submissions advance the prompt pair, independently of alerts.
             db.execute("CREATE TABLE IF NOT EXISTS prompt_voice (id INTEGER PRIMARY KEY, clip TEXT NOT NULL)")
             prior = db.execute("SELECT clip FROM prompt_voice WHERE id=1").fetchone()
@@ -177,13 +209,20 @@ def dispatch(event, payload):
             if not available:
                 raise FileNotFoundError("No installed sounds for " + event)
             name = next_clip(db, available)
-        # Failed launches roll back the duplicate check and the rotation.
-        gain = playback_volume(name, prompt=birthday)
-        file = str(SOUNDS / name)
-        if not (birthday and protocol == 2 and try_replay([*helper, file, gain])):
-            launch([PLAYER, "-v", gain, file])
-        if birthday:
-            db.execute("INSERT OR REPLACE INTO prompt_voice VALUES (1, ?)", (name,))
+        try:
+            gain = playback_volume(name, prompt=birthday)
+            file = str(SOUNDS / name)
+            if not (birthday and protocol == 2 and try_replay([*helper, file, gain])):
+                launch([PLAYER, "-v", gain, file])
+            if birthday:
+                db.execute("INSERT OR REPLACE INTO prompt_voice VALUES (1, ?)", (name,))
+        except OSError:
+            # Preserve the pending completion even if the birthday player fails.
+            # Other failures roll back the claim or the attention rotation.
+            if birthday:
+                db.execute("DELETE FROM cues WHERE session=? AND kind=? AND turn=?", (session, event, key))
+                db.commit()
+            raise
     if birthday and protocol == 1:
         try_replay(helper)
 

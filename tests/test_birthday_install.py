@@ -40,18 +40,38 @@ class BirthdayInstallTest(unittest.TestCase):
 
     def test_add_optional_cue_update_and_uninstall(self):
         installer.run(self.home, False, self.source)
-        self.assertEqual(self.prompts(), [self.external])
+        self.assertFalse(self.installed.exists())
+        self.assertEqual(self.prompts()[0], self.external)
+        self.assertEqual(len(self.prompts()), 2)
+        self.assertIn("UserPromptSubmit", self.prompts()[1]["hooks"][0]["command"])
+        stop = json.loads(self.config.read_text())["hooks"]["Stop"]
+        self.assertEqual(len(stop), 1)
+        self.assertIn("usagi.py", stop[0]["hooks"][0]["command"])
+        self.assertTrue(stop[0]["hooks"][0]["async"])
         self.wav.write_bytes(b"birthday")
         installer.run(self.home, False, self.source)
         installer.run(self.home, False, None)
         self.wav.unlink()
         installer.run(self.home, False, self.source)
         self.assertEqual(self.installed.read_bytes(), b"birthday")
+        self.assertEqual(json.loads(self.config.read_text())["hooks"]["Stop"], stop)
         self.assertEqual(len(self.prompts()), 2)
         self.assertIn("UserPromptSubmit", self.prompts()[1]["hooks"][0]["command"])
         installer.run(self.home, True, None)
         self.assertFalse(self.installed.exists())
         self.assertEqual(self.prompts(), [self.external])
+        self.assertNotIn("Stop", json.loads(self.config.read_text())["hooks"])
+
+    def test_completion_preserves_other_stop_handlers(self):
+        original = {"hooks": {"Stop": [self.external]}}
+        self.config.write_text(json.dumps(original))
+        installer.run(self.home, False, self.source)
+        installer.run(self.home, False, None)
+        handlers = json.loads(self.config.read_text())["hooks"]["Stop"]
+        self.assertEqual(handlers[0], self.external)
+        self.assertEqual(len(handlers), 2)
+        installer.run(self.home, True, None)
+        self.assertEqual(json.loads(self.config.read_text()), original)
 
     def test_invalid_optional_cue_does_not_change_installation(self):
         self.wav.write_bytes(b"invalid")
