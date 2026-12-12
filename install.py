@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import runpy
 import shlex
 import stat
@@ -21,6 +22,7 @@ PET = Path("pets/usagi")
 MANIFEST = PACK / "install.json"
 HOOKS = Path("hooks.json")
 BIRTHDAY = PACK / "sounds" / "birthday-spell-v2.wav"
+REPLAY = PACK / "usagi-replay"
 
 
 def encoded(value):
@@ -49,12 +51,13 @@ def target(home, relative):
     return path
 
 
-def replace(path, data):
+def replace(path, data, mode=None):
     if data is None:
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    if mode is None:
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         temp = Path(out.name)
         try:
@@ -71,20 +74,35 @@ def apply(home, changes, expected):
     originals = {rel: read(target(home, rel)) for rel in changes}
     if any(originals[rel] != data for rel, data in expected.items() if rel in changes):
         raise ValueError("Configuration changed during installation. Please retry.")
+    modes = {rel: stat.S_IMODE((home / rel).stat().st_mode)
+             for rel, data in originals.items() if data is not None}
     written = []
     try:
         for rel, data in changes.items():
-            if originals[rel] == data:
+            mode = 0o700 if rel == REPLAY and data is not None else modes.get(rel)
+            if originals[rel] == data and modes.get(rel) == mode:
                 continue
             path = target(home, rel)
             if read(path) != originals[rel]:
                 raise ValueError(f"File changed during installation; retry: {path}")
-            replace(path, data)
+            replace(path, data, mode)
             written.append(rel)
     except BaseException:
         for rel in reversed(written):
-            replace(home / rel, originals[rel])
+            replace(home / rel, originals[rel], modes.get(rel))
         raise
+
+
+def build_replay():
+    if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) < 14:
+        raise ValueError("--replay requires macOS 14 or later.")
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / REPLAY.name
+        result = subprocess.run(["/usr/bin/swiftc", "-O", str(ROOT / "hooks/UsagiReplay.swift"),
+                                 "-o", str(binary)])
+        if result.returncode:
+            raise ValueError("Could not build usagi-replay with swiftc.")
+        return binary.read_bytes()
 
 
 def assets(folder, audio, keep_birthday):
@@ -180,11 +198,13 @@ def edit_hooks(hooks, previous, requested, created_events):
 
 def owned_asset(name):
     p = Path(name)
-    return (p in {PET / "pet.json", PET / "spritesheet.webp", PACK / "usagi.py", BIRTHDAY} or
+    return (p in {PET / "pet.json", PET / "spritesheet.webp", PACK / "usagi.py", BIRTHDAY, REPLAY} or
             (p.parent == PACK / "sounds" and p.suffix == ".mp3"))
 
 
-def run(home, uninstall, folder):
+def run(home, uninstall, folder, replay=False):
+    if uninstall and replay:
+        raise ValueError("--replay cannot be used with --uninstall.")
     manifest_data = read(target(home, MANIFEST))
     old = json.loads(manifest_data) if manifest_data is not None else {}
     if manifest_data is not None and (not isinstance(old, dict) or old.get("version") != 1):
@@ -196,6 +216,10 @@ def run(home, uninstall, folder):
     audio = not uninstall and (folder is not None or had_audio)
     keep_birthday = audio and old.get("birthday", False) and target(home, BIRTHDAY).is_file()
     desired, events = ({}, []) if uninstall else assets(folder, audio, keep_birthday)
+    if replay:
+        if BIRTHDAY not in desired and not keep_birthday:
+            raise ValueError(f"--replay requires --sounds DIR with {BIRTHDAY.name} or an installed birthday cue.")
+        desired[REPLAY] = build_replay()
     changes = {}
     expected = {}
     previous_files = old.get("files", {})
@@ -206,6 +230,10 @@ def run(home, uninstall, folder):
         if not owned_asset(name):
             raise ValueError(f"Unexpected installer record: {name}")
         rel = Path(name)
+        if rel == REPLAY and not uninstall and not replay:
+            if target(home, rel).is_file():
+                files[name] = checksum
+            continue
         if rel == BIRTHDAY and rel not in desired and keep_birthday:
             files[name] = checksum
             continue
@@ -221,9 +249,11 @@ def run(home, uninstall, folder):
             changes[rel] = None
 
     for rel, source in desired.items():
-        data = source.read_bytes()
+        data = source if rel == REPLAY else source.read_bytes()
         current = read(target(home, rel))
         if current is not None and str(rel) not in previous_files:
+            if rel == REPLAY:
+                raise ValueError(f"Existing helper. Move it aside before installing: {home / rel}")
             if data != current:
                 raise ValueError(f"Existing file differs. Move it aside before installing: {home / rel}")
             continue  # A matching pre-existing asset remains user-owned.
@@ -232,6 +262,9 @@ def run(home, uninstall, folder):
 
     record = {"version": 1, "files": files, "audio": audio,
               "birthday": BIRTHDAY in desired or keep_birthday}
+    if str(REPLAY) in files:
+        # Only an explicit rebuild upgrades an atlas-only helper to synchronized playback.
+        record["replay_protocol"] = 2 if replay else old.get("replay_protocol", 1)
     if had_audio or audio:
         config, hooks, raw = read_hooks(home)
         original_config = encoded(config)
@@ -278,7 +311,11 @@ def main():
     mode.add_argument("--sounds", type=Path, metavar="DIR",
                       help="import 12 MP3 files and optional birthday-spell-v2.wav")
     mode.add_argument("--uninstall", action="store_true", help="remove this installation")
+    parser.add_argument("--replay", action="store_true",
+                        help="build the optional three-loop birthday replay helper (macOS 14+, swiftc)")
     args = parser.parse_args()
+    if args.replay and args.uninstall:
+        parser.error("--replay cannot be used with --uninstall")
     folder = args.sounds.expanduser().resolve() if args.sounds else None
     if not args.uninstall and folder is None and any((ROOT / "sounds").glob("*.mp3")):
         folder = ROOT / "sounds"
@@ -292,7 +329,7 @@ def main():
     fd = os.open(home, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        run(home, args.uninstall, folder)
+        run(home, args.uninstall, folder, replay=args.replay)
     finally:
         os.close(fd)
 

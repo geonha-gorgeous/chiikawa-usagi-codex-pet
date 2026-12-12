@@ -5,6 +5,7 @@ import argparse
 import hashlib
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import random
 import sqlite3
@@ -23,6 +24,7 @@ ATTENTION = tuple(clip for clips in VOICES.values() for clip in clips)
 # Match the two louder Ura recordings to the level of the other attention cues.
 CUE_GAIN = {"ura.mp3": 0.45, "wula-high.mp3": 0.78}
 BIRTHDAY = "birthday-spell-v2.wav"
+PROMPT_ALT = "puriyaha.mp3"
 REQUIRED_CLIPS = ("bryy.mp3", "fight.mp3", "haiyaha.mp3", "huh.mp3", "puriyaha.mp3",
                   "sniff.mp3", "unayaha.mp3", "ura.mp3", "wula-high.mp3", "wulala.mp3",
                   "wuyayiha.mp3", "yaha-long.mp3")
@@ -37,8 +39,10 @@ PLAYER = "/usr/bin/afplay"
 VOLUME = 0.45
 
 
-def playback_volume(name):
-    return str(round(VOLUME * CUE_GAIN.get(name, 1), 6))
+def playback_volume(name, *, prompt=False):
+    # Match the stereo alternate to the mono spell without changing permission alerts.
+    gain = 0.72 if prompt and name == PROMPT_ALT else CUE_GAIN.get(name, 1)
+    return str(round(VOLUME * gain, 6))
 
 
 def identifier(payload, *keys):
@@ -70,11 +74,50 @@ def next_clip(db, available):
     return name
 
 
+def birthday_helper():
+    """Return the verified replay command and its installed protocol version."""
+    helper = PACK / "usagi-replay"
+    atlas = PACK.parent / "pets/usagi/spritesheet.webp"
+    try:
+        if helper.is_symlink() or not helper.is_file() or not os.access(helper, os.X_OK) or not atlas.is_file():
+            return None, None
+        record = json.loads((PACK / "install.json").read_text())
+        expected = record["files"]["chiikawa-usagi/usagi-replay"]
+        if hashlib.sha256(helper.read_bytes()).hexdigest() != expected:
+            return None, None
+        return [str(helper), str(atlas)], record.get("replay_protocol", 1)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+
+
+def launch(command):
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def try_replay(command):
+    try:
+        launch(command)
+        return True
+    except OSError:
+        return False
+
+
+def is_subagent(payload):
+    return (bool(identifier(payload, "agent_id", "agent_type", "subagent_id"))
+            or payload.get("is_subagent") is True
+            or payload.get("source") == "subagent"
+            or payload.get("hook_event_name") == "SubagentStop")
+
+
 def dispatch(event, payload):
-    """Play the birthday cue once per turn, independently of attention alerts."""
+    """Keep prompt and attention rotations independent."""
     tool = identifier(payload, "tool_name").removeprefix("functions.")
     birthday = event == PROMPT_EVENT
-    if not birthday and event != "PermissionRequest" and not (event == "PreToolUse" and tool in QUESTION_TOOLS):
+    if birthday:
+        if is_subagent(payload):
+            return
+    elif event != "PermissionRequest" and not (event == "PreToolUse" and tool in QUESTION_TOOLS):
         return
 
     session = identifier(payload, "session_id", "thread-id", "thread_id", "conversation_id")
@@ -84,10 +127,11 @@ def dispatch(event, payload):
     if birthday:
         if not (SOUNDS / BIRTHDAY).is_file() or not (session or turn or identifier(payload, "prompt")):
             return
-        # Use the turn ID when available. Never write a prompt to the database.
-        fallback = "" if turn else identifier(payload, "prompt")
-        key = hashlib.sha256(json.dumps([turn, fallback]).encode()).hexdigest()
-        lifetime = 86400 if turn else 3
+        # A follow-up prompt can share the active turn ID. Only suppress immediate
+        # repeats of the same submission. Never write prompt text to the database.
+        identity = json.dumps([turn, identifier(payload, "prompt")])
+        key = hashlib.sha256(identity.encode()).hexdigest()
+        lifetime = 3
     elif session and request:
         key = json.dumps([turn, request])
         lifetime = 86400
@@ -120,7 +164,12 @@ def dispatch(event, payload):
                        (session, event, key, now))
 
         if birthday:
-            name = BIRTHDAY
+            # Only distinct submissions advance the prompt pair, independently of alerts.
+            db.execute("CREATE TABLE IF NOT EXISTS prompt_voice (id INTEGER PRIMARY KEY, clip TEXT NOT NULL)")
+            prior = db.execute("SELECT clip FROM prompt_voice WHERE id=1").fetchone()
+            alternate = not prior or prior[0] != PROMPT_ALT
+            name = PROMPT_ALT if alternate and (SOUNDS / PROMPT_ALT).is_file() else BIRTHDAY
+            helper, protocol = birthday_helper()
         else:
             available = {voice: [n for n in clips if (SOUNDS / n).is_file()]
                          for voice, clips in VOICES.items()}
@@ -128,10 +177,15 @@ def dispatch(event, payload):
             if not available:
                 raise FileNotFoundError("No installed sounds for " + event)
             name = next_clip(db, available)
-        # A failed launch rolls back both the cooldown and the rotation entry.
-        subprocess.Popen([PLAYER, "-v", playback_volume(name), str(SOUNDS / name)],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        # Failed launches roll back the duplicate check and the rotation.
+        gain = playback_volume(name, prompt=birthday)
+        file = str(SOUNDS / name)
+        if not (birthday and protocol == 2 and try_replay([*helper, file, gain])):
+            launch([PLAYER, "-v", gain, file])
+        if birthday:
+            db.execute("INSERT OR REPLACE INTO prompt_voice VALUES (1, ?)", (name,))
+    if birthday and protocol == 1:
+        try_replay(helper)
 
 
 def main():
