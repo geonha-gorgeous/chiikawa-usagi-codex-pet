@@ -17,15 +17,13 @@ import time
 VOICES = {
     "huh": ("huh.mp3",),
     "wuyayiha": ("wuyayiha.mp3",),
-    "puriyaha": ("puriyaha.mp3",),
     "ura": ("wula-high.mp3", "ura.mp3"),
 }
 ATTENTION = tuple(clip for clips in VOICES.values() for clip in clips)
 # Match the two louder Ura recordings to the level of the other attention cues.
 CUE_GAIN = {"ura.mp3": 0.45, "wula-high.mp3": 0.78}
 BIRTHDAY = "birthday-spell-v2.wav"
-PROMPT_ALT = "puriyaha.mp3"
-COMPLETION = "unayaha.mp3"
+COMPLETION = "puriyaha.mp3"
 REQUIRED_CLIPS = ("bryy.mp3", "fight.mp3", "haiyaha.mp3", "huh.mp3", "puriyaha.mp3",
                   "sniff.mp3", "unayaha.mp3", "ura.mp3", "wula-high.mp3", "wulala.mp3",
                   "wuyayiha.mp3", "yaha-long.mp3")
@@ -40,9 +38,9 @@ PLAYER = "/usr/bin/afplay"
 VOLUME = 0.45
 
 
-def playback_volume(name, *, prompt=False):
-    # Match the stereo alternate to the mono spell without changing permission alerts.
-    gain = 0.72 if prompt and name == PROMPT_ALT else CUE_GAIN.get(name, 1)
+def playback_volume(name, *, completion=False):
+    # Keep the stereo completion cue at its previous level and previews at full gain.
+    gain = 0.72 if completion else CUE_GAIN.get(name, 1)
     return str(round(VOLUME * gain, 6))
 
 
@@ -196,11 +194,7 @@ def dispatch(event, payload):
                            (session, token, now))
             if not (SOUNDS / BIRTHDAY).is_file():
                 return
-            # Only distinct submissions advance the prompt pair, independently of alerts.
-            db.execute("CREATE TABLE IF NOT EXISTS prompt_voice (id INTEGER PRIMARY KEY, clip TEXT NOT NULL)")
-            prior = db.execute("SELECT clip FROM prompt_voice WHERE id=1").fetchone()
-            alternate = not prior or prior[0] != PROMPT_ALT
-            name = PROMPT_ALT if alternate and (SOUNDS / PROMPT_ALT).is_file() else BIRTHDAY
+            name = BIRTHDAY
             helper, protocol = birthday_helper()
         else:
             available = {voice: [n for n in clips if (SOUNDS / n).is_file()]
@@ -210,12 +204,10 @@ def dispatch(event, payload):
                 raise FileNotFoundError("No installed sounds for " + event)
             name = next_clip(db, available)
         try:
-            gain = playback_volume(name, prompt=birthday)
+            gain = playback_volume(name, completion=completion)
             file = str(SOUNDS / name)
             if not (birthday and protocol == 2 and try_replay([*helper, file, gain])):
                 launch([PLAYER, "-v", gain, file])
-            if birthday:
-                db.execute("INSERT OR REPLACE INTO prompt_voice VALUES (1, ?)", (name,))
         except OSError:
             # Preserve the pending completion even if the birthday player fails.
             # Other failures roll back the claim or the attention rotation.

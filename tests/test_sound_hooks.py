@@ -22,7 +22,7 @@ class SoundHooksTest(unittest.TestCase):
         pack = Path(temp.name).resolve() / "chiikawa-usagi"
         root = pack / "sounds"
         root.mkdir(parents=True)
-        for name in (*usagi.ATTENTION, usagi.COMPLETION):
+        for name in usagi.REQUIRED_CLIPS:
             (root / name).touch()
         settings = patch.multiple(usagi, PACK=pack, SOUNDS=root, DATABASE=pack / "state" / "cues.sqlite3")
         settings.start()
@@ -38,7 +38,7 @@ class SoundHooksTest(unittest.TestCase):
                                    "tool_response": {"exit_code": 1}})
         self.play.assert_not_called()
 
-    def test_prompt_alternates_once_per_distinct_submission(self):
+    def test_each_distinct_submission_plays_only_the_birthday_spell(self):
         (usagi.SOUNDS / usagi.BIRTHDAY).touch()
         prompt = {"session_id": "s", "turn_id": "t", "prompt": "example"}
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -50,24 +50,21 @@ class SoundHooksTest(unittest.TestCase):
         for event in ("SessionStart", "PreModelRequest", "SubagentStart", "SubagentStop"):
             usagi.dispatch(event, prompt)
         self.assertEqual(self.play.call_count, 3)
-        self.assertEqual([c.args[0] for c in self.play.call_args_list], [
-            [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / "puriyaha.mp3")],
-            [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / "birthday-spell-v2.wav")],
-            [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / "puriyaha.mp3")],
-        ])
+        spell = [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / "birthday-spell-v2.wav")]
+        self.assertEqual([c.args[0] for c in self.play.call_args_list], [spell] * 3)
         with sqlite3.connect(usagi.DATABASE) as db:
             self.assertFalse(db.execute("SELECT * FROM rotation").fetchall())
         db.close()
 
-    def test_prompt_missing_alternate_and_recovery(self):
+    def test_prompt_is_independent_of_missing_or_restored_completion_clip(self):
         (usagi.SOUNDS / usagi.BIRTHDAY).touch()
-        (usagi.SOUNDS / usagi.PROMPT_ALT).unlink()
+        (usagi.SOUNDS / usagi.COMPLETION).unlink()
         for turn in ("one", "two"):
             usagi.dispatch(usagi.PROMPT_EVENT, {"turn_id": turn})
-        (usagi.SOUNDS / usagi.PROMPT_ALT).touch()
+        (usagi.SOUNDS / usagi.COMPLETION).touch()
         usagi.dispatch(usagi.PROMPT_EVENT, {"turn_id": "three"})
         self.assertEqual([Path(c.args[0][-1]).name for c in self.play.call_args_list],
-                         [usagi.BIRTHDAY, usagi.BIRTHDAY, usagi.PROMPT_ALT])
+                         [usagi.BIRTHDAY] * 3)
 
     def test_prompt_launch_retry_and_attention_gain(self):
         (usagi.SOUNDS / usagi.BIRTHDAY).touch()
@@ -78,12 +75,12 @@ class SoundHooksTest(unittest.TestCase):
         self.play.reset_mock(side_effect=True)
         usagi.dispatch(usagi.PROMPT_EVENT, payload)
         for clip in usagi.ATTENTION:
-            if clip != usagi.PROMPT_ALT:
+            if clip != "huh.mp3":
                 (usagi.SOUNDS / clip).unlink()
         usagi.dispatch("PermissionRequest", dict(payload, request_id="permission"))
         usagi.dispatch(usagi.PROMPT_EVENT, dict(payload, turn_id="second"))
         self.assertEqual([(Path(c.args[0][-1]).name, c.args[0][-2]) for c in self.play.call_args_list],
-                         [(usagi.PROMPT_ALT, "0.324"), (usagi.PROMPT_ALT, "0.45"),
+                         [(usagi.BIRTHDAY, "0.45"), ("huh.mp3", "0.45"),
                           (usagi.BIRTHDAY, "0.45")])
 
     def test_stop_and_notify_share_one_completion_without_birthday_audio(self):
@@ -101,7 +98,7 @@ class SoundHooksTest(unittest.TestCase):
         usagi.dispatch("Stop", notify)
         self.play.assert_called_once()
         self.assertEqual(self.play.call_args.args[0],
-                         [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / "unayaha.mp3")])
+                         [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / "puriyaha.mp3")])
         self.assertNotIn(b"private-test", usagi.DATABASE.read_bytes())
 
     def test_completions_follow_the_latest_prompt_and_leave_attention_rotation_alone(self):
@@ -117,8 +114,8 @@ class SoundHooksTest(unittest.TestCase):
         usagi.dispatch("UserPromptSubmit", dict(prompt, turn_id="second", prompt="follow-up"))
         usagi.dispatch("Stop", {"session_id": "s", "turn_id": "second", "stop_hook_active": True})
         self.assertEqual([Path(call.args[0][-1]).name for call in self.play.call_args_list],
-                         [usagi.PROMPT_ALT, usagi.BIRTHDAY, usagi.COMPLETION,
-                          usagi.PROMPT_ALT, usagi.COMPLETION])
+                         [usagi.BIRTHDAY, usagi.BIRTHDAY, usagi.COMPLETION,
+                          usagi.BIRTHDAY, usagi.COMPLETION])
         with sqlite3.connect(usagi.DATABASE) as db:
             self.assertFalse(db.execute("SELECT * FROM rotation").fetchall())
         db.close()
@@ -205,12 +202,15 @@ class SoundHooksTest(unittest.TestCase):
             list(pool.map(lambda _: usagi.dispatch("UserPromptSubmit", prompt), range(8)))
         usagi.dispatch("UserPromptSubmit", dict(prompt, prompt="follow-up"))
         usagi.dispatch("PermissionRequest", prompt)
+        usagi.dispatch("Stop", prompt)
         command = [str(helper), str(atlas), str(usagi.SOUNDS / usagi.BIRTHDAY), "0.45"]
         self.assertTrue(all(Path(arg).is_absolute() for arg in command[:3]))
         calls = self.play.call_args_list
-        alternate = [str(helper), str(atlas), str(usagi.SOUNDS / usagi.PROMPT_ALT), "0.324"]
-        self.assertEqual([c.args[0] for c in calls[:2]], [alternate, command])
-        self.assertEqual([c.args[0][0] for c in calls[2:]], [usagi.PLAYER])
+        self.assertEqual([c.args[0] for c in calls[:2]], [command, command])
+        self.assertEqual([c.args[0][0] for c in calls[2:]], [usagi.PLAYER, usagi.PLAYER])
+        self.assertIn(Path(calls[2].args[0][-1]).name, usagi.ATTENTION)
+        self.assertEqual(calls[3].args[0],
+                         [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / "puriyaha.mp3")])
 
     def test_synchronized_replay_falls_back_once_on_launch_or_verification_failure(self):
         helper, _ = self.replay_files(protocol=2)
@@ -225,17 +225,17 @@ class SoundHooksTest(unittest.TestCase):
         audio = [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / usagi.BIRTHDAY)]
         calls = self.play.call_args_list
         self.assertEqual(calls[0].args[0][0], str(helper))
-        alternate = [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / usagi.PROMPT_ALT)]
-        self.assertEqual([c.args[0] for c in calls[1:]], [alternate, audio, alternate])
+        self.assertEqual([c.args[0] for c in calls[1:]], [audio] * 3)
 
     def test_preview_with_synchronized_replay_is_audio_only(self):
         self.replay_files(protocol=2)
-        with patch.object(usagi.sys, "argv", ["usagi.py", "--preview", usagi.BIRTHDAY]), \
-                patch.object(usagi.subprocess, "run") as preview:
-            preview.return_value.returncode = 0
-            self.assertEqual(usagi.main(), 0)
-        preview.assert_called_once_with(
-            [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / usagi.BIRTHDAY)])
+        for name in (usagi.BIRTHDAY, "puriyaha.mp3"):
+            with patch.object(usagi.sys, "argv", ["usagi.py", "--preview", name]), \
+                    patch.object(usagi.subprocess, "run") as preview:
+                preview.return_value.returncode = 0
+                self.assertEqual(usagi.main(), 0)
+            preview.assert_called_once_with(
+                [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / name)])
         self.play.assert_not_called()
 
     def test_legacy_replay_once_per_distinct_prompt_with_separate_audio(self):
@@ -248,6 +248,8 @@ class SoundHooksTest(unittest.TestCase):
         calls = self.play.call_args_list
         self.assertEqual([c.args[0][0] for c in calls],
                          [usagi.PLAYER, str(helper), usagi.PLAYER, str(helper), usagi.PLAYER])
+        spell = [usagi.PLAYER, "-v", "0.45", str(usagi.SOUNDS / usagi.BIRTHDAY)]
+        self.assertEqual([c.args[0] for c in calls[:4:2]], [spell, spell])
         for call in calls[1::2]:
             self.assertEqual(call.args[0], [str(helper), str(atlas)])
             self.assertTrue(call.kwargs["start_new_session"])
@@ -317,11 +319,10 @@ class SoundHooksTest(unittest.TestCase):
         self.assertEqual(self.play.call_count, 24)
         names = [Path(call.args[0][-1]).name for call in self.play.call_args_list]
         takes = [n for n in names if n in ("wula-high.mp3", "ura.mp3")]
-        self.assertEqual(takes, ["wula-high.mp3", "ura.mp3"] * 3)
+        self.assertEqual(takes, ["wula-high.mp3", "ura.mp3"] * 4)
         voices = ["ura.mp3" if n == "wula-high.mp3" else n for n in names]
-        for i in range(0, len(voices), 4):
-            self.assertEqual(set(voices[i:i+4]),
-                             {"ura.mp3", "wuyayiha.mp3", "puriyaha.mp3", "huh.mp3"})
+        for i in range(0, len(voices), 3):
+            self.assertEqual(set(voices[i:i+3]), {"ura.mp3", "wuyayiha.mp3", "huh.mp3"})
         self.assertTrue(all(a != b for a, b in zip(voices, voices[1:])))
         for call, name in zip(self.play.call_args_list, names):
             expected = {"ura.mp3": "0.2025", "wula-high.mp3": "0.351"}.get(name, "0.45")
@@ -332,12 +333,34 @@ class SoundHooksTest(unittest.TestCase):
         with sqlite3.connect(usagi.DATABASE) as db:
             db.execute("CREATE TABLE rotation (clip TEXT PRIMARY KEY, last_play INTEGER NOT NULL)")
             db.executemany("INSERT INTO rotation VALUES (?, ?)",
-                           [("ura.mp3", 4), ("wula-high.mp3", 7), ("puriyaha.mp3", 9)])
+                           [("ura.mp3", 4), ("wula-high.mp3", 7), ("huh.mp3", 9)])
         db.close()
         with patch.object(usagi.random, "choice", side_effect=lambda names: names[-1]) as choose:
             usagi.dispatch("PermissionRequest", {})
-        self.assertNotIn("puriyaha", choose.call_args.args[0])
+        self.assertNotIn("huh", choose.call_args.args[0])
         self.assertEqual(Path(self.play.call_args.args[0][-1]).name, "ura.mp3")
+
+    def test_upgrade_ignores_legacy_prompt_and_attention_entries_for_puriyaha(self):
+        (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        usagi.DATABASE.parent.mkdir()
+        with sqlite3.connect(usagi.DATABASE) as db:
+            db.execute("CREATE TABLE prompt_voice (id INTEGER PRIMARY KEY, clip TEXT NOT NULL)")
+            db.execute("INSERT INTO prompt_voice VALUES (1, 'puriyaha.mp3')")
+            db.execute("CREATE TABLE rotation (clip TEXT PRIMARY KEY, last_play INTEGER NOT NULL)")
+            db.execute("INSERT INTO rotation VALUES ('puriyaha.mp3', 9)")
+            db.execute("CREATE TABLE voice_round (voice TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO voice_round VALUES ('puriyaha')")
+        db.close()
+        for turn in ("one", "two"):
+            prompt = {"session_id": "s", "turn_id": turn}
+            usagi.dispatch("UserPromptSubmit", prompt)
+            usagi.dispatch("Stop", prompt)
+        for _ in range(6):
+            usagi.dispatch("PermissionRequest", {})
+        names = [Path(c.args[0][-1]).name for c in self.play.call_args_list]
+        self.assertEqual(names[:4], ["birthday-spell-v2.wav", "puriyaha.mp3"] * 2)
+        self.assertEqual(len(names), 10)
+        self.assertNotIn("puriyaha.mp3", names[4:])
 
     def test_missing_takes_and_failed_playback_do_not_consume_turns(self):
         for clip in usagi.ATTENTION:
