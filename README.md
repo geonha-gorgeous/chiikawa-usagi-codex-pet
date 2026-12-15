@@ -100,7 +100,7 @@ python3 install.py --sounds "$HOME/Downloads/usagi-clean"
 
 Windows에서 Codex가 PowerShell로 훅을 실행할 때 쓰는 음성 알림입니다. 설치기는 펫 파일도 함께 복사합니다. WSL은 지원 범위에 포함되지 않습니다. 생일요정 3회 재생과 드래그 도우미는 macOS 전용입니다.
 
-macOS에서 PowerShell로 훅을 실행하고 `ffplay`로 음원 13개를 무음 재생했습니다. Windows PC에서 Codex 알림이 실제 스피커로 들리는지는 아직 확인하지 못했습니다.
+Windows Server 2025에서 [설치·재생·제거 테스트](tests/test_windows_integration.py)를 실행했습니다. PowerShell에서 네 가지 훅과 미리 듣기를 확인했습니다. 테스트에서는 무음 출력 장치를 쓰므로 실제 스피커로 들리는지는 확인하지 못했습니다.
 
 ### 준비
 

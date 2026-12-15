@@ -253,6 +253,14 @@ def owned_asset(name):
             (p.parent == PACK / "sounds" and p.suffix == ".mp3"))
 
 
+def report(message):
+    # A caller importing run() may redirect stdout to a legacy Windows code page.
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        print(message.encode("ascii", "backslashreplace").decode("ascii"))
+
+
 def run(home, uninstall, folder, replay=False):
     if uninstall and replay:
         raise ValueError("--replay cannot be used with --uninstall.")
@@ -297,7 +305,7 @@ def run(home, uninstall, folder, replay=False):
         if current is not None and digest(current) != checksum:
             if rel in desired:
                 raise ValueError(f"Locally modified file. Move it aside before updating: {home / rel}")
-            print(f"Keeping locally modified file: {home / rel}")
+            report(f"Keeping locally modified file: {home / rel}")
         elif rel not in desired:
             changes[rel] = None
 
@@ -357,11 +365,11 @@ def run(home, uninstall, folder, replay=False):
                 pass  # Keep directories that contain other files.
         print("Removed Usagi's registered hooks and installer-owned files.")
     elif audio:
-        print(f"Installed Usagi in {home}. Open /hooks in Codex CLI to review the sound hooks.")
+        report(f"Installed Usagi in {home}. Open /hooks in Codex CLI to review the sound hooks.")
     else:
         add = (r'py -3 install.py --sounds "$HOME\Downloads\usagi-sounds"' if WINDOWS
                else "python3 install.py --sounds /path/to/mp3-folder")
-        print(f"Installed the Usagi pet in {home}. To add sounds, run: {add}")
+        report(f"Installed the Usagi pet in {home}. To add sounds, run: {add}")
 
 
 def main():
