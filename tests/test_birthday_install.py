@@ -30,13 +30,16 @@ class BirthdayInstallTest(unittest.TestCase):
         self.config = self.home / "hooks.json"
         self.external = {"hooks": [{"type": "command", "command": "other-hook"}]}
         self.config.write_text(json.dumps({"hooks": {"UserPromptSubmit": [self.external]}}))
-        afinfo = patch.object(installer.subprocess, "run")
-        self.check = afinfo.start()
+        tools = patch.object(installer, "windows_tool", side_effect=lambda name: str(self.home / name))
+        tools.start()
+        self.addCleanup(tools.stop)
+        commands = patch.object(installer.subprocess, "run")
+        self.check = commands.start()
         self.check.return_value.returncode = 0
-        self.addCleanup(afinfo.stop)
+        self.addCleanup(commands.stop)
 
     def prompts(self):
-        return json.loads(self.config.read_text())["hooks"]["UserPromptSubmit"]
+        return json.loads(self.config.read_bytes())["hooks"]["UserPromptSubmit"]
 
     def test_add_optional_cue_update_and_uninstall(self):
         installer.run(self.home, False, self.source)
@@ -44,7 +47,7 @@ class BirthdayInstallTest(unittest.TestCase):
         self.assertEqual(self.prompts()[0], self.external)
         self.assertEqual(len(self.prompts()), 2)
         self.assertIn("UserPromptSubmit", self.prompts()[1]["hooks"][0]["command"])
-        stop = json.loads(self.config.read_text())["hooks"]["Stop"]
+        stop = json.loads(self.config.read_bytes())["hooks"]["Stop"]
         self.assertEqual(len(stop), 1)
         self.assertIn("usagi.py", stop[0]["hooks"][0]["command"])
         self.assertTrue(stop[0]["hooks"][0]["async"])
@@ -54,29 +57,29 @@ class BirthdayInstallTest(unittest.TestCase):
         self.wav.unlink()
         installer.run(self.home, False, self.source)
         self.assertEqual(self.installed.read_bytes(), b"birthday")
-        self.assertEqual(json.loads(self.config.read_text())["hooks"]["Stop"], stop)
+        self.assertEqual(json.loads(self.config.read_bytes())["hooks"]["Stop"], stop)
         self.assertEqual(len(self.prompts()), 2)
         self.assertIn("UserPromptSubmit", self.prompts()[1]["hooks"][0]["command"])
         installer.run(self.home, True, None)
         self.assertFalse(self.installed.exists())
         self.assertEqual(self.prompts(), [self.external])
-        self.assertNotIn("Stop", json.loads(self.config.read_text())["hooks"])
+        self.assertNotIn("Stop", json.loads(self.config.read_bytes())["hooks"])
 
     def test_completion_preserves_other_stop_handlers(self):
         original = {"hooks": {"Stop": [self.external]}}
         self.config.write_text(json.dumps(original))
         installer.run(self.home, False, self.source)
         installer.run(self.home, False, None)
-        handlers = json.loads(self.config.read_text())["hooks"]["Stop"]
+        handlers = json.loads(self.config.read_bytes())["hooks"]["Stop"]
         self.assertEqual(handlers[0], self.external)
         self.assertEqual(len(handlers), 2)
         installer.run(self.home, True, None)
-        self.assertEqual(json.loads(self.config.read_text()), original)
+        self.assertEqual(json.loads(self.config.read_bytes()), original)
 
     def test_invalid_optional_cue_does_not_change_installation(self):
         self.wav.write_bytes(b"invalid")
         self.check.side_effect = lambda args, **kwargs: CompletedProcess(
-            args, int(args[-1] == str(self.wav)))
+            args, int(str(self.wav) in args))
         with self.assertRaisesRegex(ValueError, self.wav.name):
             installer.run(self.home, False, self.source)
         self.assertEqual(self.prompts(), [self.external])
@@ -90,6 +93,50 @@ class BirthdayInstallTest(unittest.TestCase):
         self.assertEqual(self.installed.read_bytes(), b"local edit")
         self.assertEqual(self.prompts(), [self.external])
 
+    @patch.object(installer, "WINDOWS", True)
+    def test_windows_install_paths_and_upgrade(self):
+        home = self.home / "우사기's $HOME & Codex"
+        self.wav.write_bytes(b"birthday")
+        with patch.object(installer.sys, "executable", r"C:\Program Files\O'Neil\python.exe"):
+            installer.run(home, False, self.source)
+            installer.run(home, False, None)
+        config = json.loads((home / installer.HOOKS).read_bytes())
+        commands = [c.args[0] for c in self.check.call_args_list]
+        checks = [cmd for cmd in commands if Path(cmd[0]).name == "ffmpeg.exe"]
+        self.assertEqual(len(checks), 13)
+        self.assertIn(str(self.wav), checks[-1])
+        self.assertEqual(checks[-1][checks[-1].index("-f") + 1], "wav")
+        record = json.loads((home / installer.MANIFEST).read_bytes())
+        self.assertEqual(record["ffplay"], str(self.home / "ffplay.exe"))
+        for event in ("UserPromptSubmit", "PermissionRequest", "PreToolUse", "Stop"):
+            groups = config["hooks"][event]
+            self.assertEqual(len(groups), 1)
+            handler = groups[0]["hooks"][0]
+            script = str(home / installer.PACK / "usagi.py").replace("'", "''")
+            self.assertEqual(handler["command"],
+                             r"& 'C:\Program Files\O''Neil\python.exe' -I -X utf8 "
+                             f"'{script}' {event}")
+            self.assertTrue(handler["async"])
+        installer.run(home, True, None)
+        self.assertFalse((home / installer.HOOKS).exists())
+        self.assertFalse((home / installer.PACK).exists())
+
+    @patch.object(installer, "WINDOWS", True)
+    def test_windows_missing_player_or_mac_replay_leaves_home_untouched(self):
+        def missing_player(name):
+            if name == "ffplay.exe":
+                raise ValueError("Missing ffplay.exe")
+            return str(self.home / name)
+
+        installer.windows_tool.side_effect = missing_player
+        with self.assertRaisesRegex(ValueError, "ffplay.exe"):
+            installer.run(self.home, False, self.source)
+        with self.assertRaisesRegex(ValueError, "macOS"):
+            installer.run(self.home, False, self.source, replay=True)
+        self.assertEqual(self.prompts(), [self.external])
+        self.assertFalse((self.home / installer.MANIFEST).exists())
+
+    @unittest.skipIf(installer.WINDOWS, "macOS replay helper")
     @patch.object(installer, "build_replay", return_value=b"helper")
     def test_replay_requires_birthday_sound_and_explicit_opt_in(self, build):
         for source in (None, self.source):
@@ -118,6 +165,7 @@ class BirthdayInstallTest(unittest.TestCase):
         self.assertFalse(helper.exists())
         self.assertEqual(self.prompts(), [self.external])
 
+    @unittest.skipIf(installer.WINDOWS, "macOS replay helper")
     @patch.object(installer, "build_replay", return_value=b"helper")
     def test_replay_protocol_does_not_change_until_the_helper_is_rebuilt(self, build):
         self.wav.write_bytes(b"birthday")
@@ -139,6 +187,7 @@ class BirthdayInstallTest(unittest.TestCase):
         installer.run(self.home, False, None)
         self.assertNotIn("replay_protocol", json.loads(manifest.read_text()))
 
+    @unittest.skipIf(installer.WINDOWS, "macOS replay helper")
     @patch.object(installer, "build_replay", return_value=b"helper")
     def test_replay_install_preserves_changes_and_rolls_back_file_mode(self, build):
         self.wav.write_bytes(b"birthday")
@@ -164,6 +213,7 @@ class BirthdayInstallTest(unittest.TestCase):
         installer.run(self.home, True, None)
         self.assertEqual(helper.read_bytes(), b"local edit")
 
+    @unittest.skipIf(installer.WINDOWS, "macOS replay helper")
     def test_failed_replay_build_leaves_hooks_and_assets_alone(self):
         self.wav.write_bytes(b"birthday")
         with patch.object(installer, "build_replay", side_effect=ValueError("swiftc failed")):

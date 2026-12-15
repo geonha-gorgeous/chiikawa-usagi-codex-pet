@@ -24,7 +24,9 @@ class SoundHooksTest(unittest.TestCase):
         root.mkdir(parents=True)
         for name in usagi.REQUIRED_CLIPS:
             (root / name).touch()
-        settings = patch.multiple(usagi, PACK=pack, SOUNDS=root, DATABASE=pack / "state" / "cues.sqlite3")
+        # These assertions cover afplay and both macOS replay protocols.
+        settings = patch.multiple(usagi, WINDOWS=False, PACK=pack, SOUNDS=root,
+                                  DATABASE=pack / "state" / "cues.sqlite3")
         settings.start()
         self.addCleanup(settings.stop)
         player = patch.object(usagi.subprocess, "Popen")
@@ -37,6 +39,65 @@ class SoundHooksTest(unittest.TestCase):
             usagi.dispatch(event, {"tool_name": "Bash", "status": "failed",
                                    "tool_response": {"exit_code": 1}})
         self.play.assert_not_called()
+
+    @patch.object(usagi, "WINDOWS", True)
+    @patch.object(usagi.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True)
+    def test_windows_audio_and_preview(self):
+        player = usagi.PACK / "음성 재생" / "ffplay.exe"
+        player.parent.mkdir()
+        player.touch()
+        (usagi.PACK / "install.json").write_bytes(json.dumps({"ffplay": str(player)}).encode())
+        self.play.return_value.returncode = 0
+        self.play.return_value.communicate.return_value = (None, b"")
+        prompt = {"session_id": "세션", "turn_id": "turn", "prompt": "never-forward-this-prompt"}
+        usagi.dispatch(usagi.PROMPT_EVENT, prompt)
+        self.play.assert_not_called()
+        usagi.dispatch("Stop", prompt)
+        (usagi.SOUNDS / usagi.BIRTHDAY).touch()
+        prompt["turn_id"] = "second"
+        for event in (usagi.PROMPT_EVENT, usagi.PROMPT_EVENT, "Stop", "Stop"):
+            usagi.dispatch(event, prompt)
+        usagi.dispatch("PermissionRequest", prompt)
+        usagi.dispatch("PreToolUse", dict(prompt, tool_name="request_user_input"))
+        calls = self.play.call_args_list
+        names = [Path(c.args[0][-1]).name for c in calls]
+        self.assertEqual(names[:3], [usagi.COMPLETION, usagi.BIRTHDAY, usagi.COMPLETION])
+        self.assertEqual(len(names), 5)
+        self.assertTrue(all(n in usagi.ATTENTION for n in names[3:]))
+        self.assertEqual(self.play.return_value.communicate.call_count, 5)
+        for call, name in zip(calls, names):
+            command = call.args[0]
+            self.assertEqual(command[0], str(player))
+            self.assertEqual(call.kwargs["creationflags"], usagi.subprocess.CREATE_NO_WINDOW)
+            self.assertIn("-nodisp", command)
+            self.assertIn("-autoexit", command)
+            self.assertNotIn(prompt["prompt"], " ".join(command))
+            gain = usagi.playback_volume(name, completion=name == usagi.COMPLETION)
+            self.assertIn("volume=" + gain, command)
+        with patch.object(usagi.sys, "argv", ["usagi.py", "--preview", usagi.COMPLETION]):
+            self.assertEqual(usagi.main(), 0)
+            self.assertIn("volume=0.45", self.play.call_args.args[0])
+        player.unlink()
+        with self.assertRaisesRegex(OSError, "ffplay.exe"):
+            usagi.dispatch("PermissionRequest", prompt)
+
+    @patch.object(usagi, "WINDOWS", True)
+    @patch.object(usagi, "playback_command", return_value=["ffplay.exe"])
+    @patch.object(usagi, "launch")
+    def test_windows_player_failures_are_reported(self, launch, command):
+        child = launch.return_value
+        child.returncode = 1
+        child.communicate.return_value = (None, b"")
+        with self.assertRaisesRegex(OSError, "status 1"):
+            usagi.dispatch("PermissionRequest", {})
+        child.returncode = 0
+        child.communicate.return_value = (None, b"Invalid data found when processing input")
+        with self.assertRaisesRegex(OSError, "playback error"):
+            usagi.dispatch("PermissionRequest", {})
+        child.communicate.side_effect = [usagi.subprocess.TimeoutExpired("ffplay", 8), (None, b"")]
+        with self.assertRaisesRegex(OSError, "timed out"):
+            usagi.dispatch("PermissionRequest", {})
+        child.kill.assert_called_once_with()
 
     def test_each_distinct_submission_plays_only_the_birthday_spell(self):
         (usagi.SOUNDS / usagi.BIRTHDAY).touch()

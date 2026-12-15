@@ -1,0 +1,78 @@
+"""Exercise the installed Windows hooks in PowerShell with silent, generated audio."""
+
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+POWERSHELL = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+
+
+@unittest.skipUnless(sys.platform == "win32" and POWERSHELL and shutil.which("ffmpeg.exe")
+                     and shutil.which("ffplay.exe"), "Requires Windows, PowerShell and FFmpeg with ffplay")
+class WindowsIntegrationTest(unittest.TestCase):
+    def test_install_powershell_hooks_preview_and_remove(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "우사기's Codex"
+            sounds = Path(tmp) / "원본 음성"
+            home.mkdir()
+            sounds.mkdir()
+            env = dict(os.environ, CODEX_HOME=str(home), SDL_AUDIODRIVER="dummy")
+
+            def run(*args, payload=None):
+                result = subprocess.run(args, cwd=tmp, env=env, input=payload or b"",
+                                        capture_output=True, timeout=45)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.strip(), b"")
+
+            wav = sounds / "birthday-spell-v2.wav"
+            mp3 = Path(tmp) / "silent.mp3"
+            run("ffmpeg.exe", "-v", "error", "-f", "lavfi", "-i",
+                "anullsrc=r=44100:cl=mono:d=0.12", wav, mp3)
+            aliases = json.loads((ROOT / "tools/sound-filenames.json").read_bytes())
+            for original in aliases:
+                shutil.copyfile(mp3, sounds / original)
+
+            config = home / "hooks.json"
+            other = {"hooks": [{"type": "command", "command": "other-hook"}]}
+            original_config = {"hooks": {"Stop": [other]}}
+            config.write_bytes(json.dumps(original_config).encode())
+            install = (sys.executable, ROOT / "install.py")
+            run(*install, "--sounds", sounds)
+            registered = json.loads(config.read_bytes())
+            run(*install)
+            self.assertEqual(json.loads(config.read_bytes()), registered)
+            hooks = registered["hooks"]
+            self.assertEqual(hooks["Stop"][0], other)
+            pack = home / "chiikawa-usagi"
+            for event, pending, alerts in (("UserPromptSubmit", 1, 0), ("PermissionRequest", 1, 1),
+                                           ("PreToolUse", 1, 2), ("Stop", 0, 2), ("Stop", 0, 2)):
+                handler = hooks[event][-1]["hooks"][0]
+                self.assertTrue(handler["async"])
+                data = {"session_id": "세션", "turn_id": "turn", "hook_event_name": event,
+                        "tool_name": "request_user_input", "tool_use_id": event}
+                run(POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", handler["command"],
+                    payload=json.dumps(data, ensure_ascii=False).encode("utf-8"))
+                with closing(sqlite3.connect(pack / "state/cues.sqlite3")) as db:
+                    count = db.execute("SELECT COUNT(*) FROM cues WHERE session=? "
+                                       "AND kind='pending-completion'", ("세션",)).fetchone()[0]
+                    self.assertEqual(count, pending)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM rotation").fetchone()[0], alerts)
+
+            for clip in (wav.name, "puriyaha.mp3"):
+                run(sys.executable, pack / "usagi.py", "--preview", clip)
+            run(*install, "--uninstall")
+            self.assertEqual(json.loads(config.read_bytes()), original_config)
+            self.assertFalse(pack.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

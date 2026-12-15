@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Install or remove the Usagi pet and macOS sound hooks for the current user."""
+"""Install or remove the Usagi pet and sound hooks on macOS or Windows."""
 
 import argparse
-import fcntl
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -17,6 +17,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent
+WINDOWS = sys.platform == "win32"
 PACK = Path("chiikawa-usagi")
 PET = Path("pets/usagi")
 MANIFEST = PACK / "install.json"
@@ -58,15 +59,38 @@ def replace(path, data, mode=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     if mode is None:
         mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-        temp = Path(out.name)
-        try:
+    out = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(out.name)
+    try:
+        with out:
             out.write(data)
             out.flush()
-            os.fchmod(out.fileno(), mode)
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
+            if not WINDOWS:
+                os.fchmod(out.fileno(), mode)
+        # Windows requires the temporary file handle to be closed before renaming.
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+@contextmanager
+def install_lock(home):
+    if WINDOWS:
+        # Exclusive creation, automatically deleted when the last handle closes.
+        try:
+            fd = os.open(home / ".usagi-install.lock",
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TEMPORARY)
+        except FileExistsError as exc:
+            raise ValueError("Another Usagi installation is running. Please retry.") from exc
+    else:
+        import fcntl
+        fd = os.open(home, os.O_RDONLY)
+    try:
+        if not WINDOWS:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def apply(home, changes, expected):
@@ -105,6 +129,36 @@ def build_replay():
         return binary.read_bytes()
 
 
+def windows_tool(name):
+    # Never look in the current project for executables to run on future hooks.
+    for folder in os.get_exec_path():
+        path = Path(folder.strip('"')) / name
+        if path.is_absolute() and path.is_file():
+            return str(path)
+    raise ValueError(f"Missing {name} on PATH. Install a Windows FFmpeg build with ffmpeg and ffplay.")
+
+
+def check_clip(source, decoder):
+    if WINDOWS:
+        command = [decoder, "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
+                   "-protocol_whitelist", "file", "-f", source.suffix[1:].lower(),
+                   "-i", str(source), "-map", "0:a:0", "-f", "null", "-"]
+    else:
+        command = ["/usr/bin/afinfo", str(source)]
+    if subprocess.run(command, capture_output=True).returncode:
+        raise ValueError(f"Could not decode this audio file: {source}")
+
+
+def hook_command(script, event):
+    if WINDOWS:
+        # PowerShell also recognizes typographic single quotes as delimiters.
+        def quote(value):
+            return "'" + "".join(c * 2 if c in "'\u2018\u2019\u201a\u201b" else c
+                                 for c in str(value)) + "'"
+        return f"& {quote(sys.executable)} -I -X utf8 {quote(script)} {event}"
+    return shlex.join([sys.executable, str(script), event])
+
+
 def assets(folder, audio):
     paths = {PET / n: ROOT / "pet/usagi" / n for n in ("pet.json", "spritesheet.webp")}
     if not audio:
@@ -113,7 +167,8 @@ def assets(folder, audio):
     runtime = runpy.run_path(str(script))
     paths[PACK / "usagi.py"] = script
     if folder is not None:
-        aliases = {v: k for k, v in json.loads((ROOT / "tools/sound-filenames.json").read_text()).items()}
+        decoder = windows_tool("ffmpeg.exe") if WINDOWS else None
+        aliases = {v: k for k, v in json.loads((ROOT / "tools/sound-filenames.json").read_bytes()).items()}
         missing = []
         for name in runtime["REQUIRED_CLIPS"]:
             source = folder / name
@@ -122,15 +177,13 @@ def assets(folder, audio):
             if not source.is_file():
                 missing.append(name)
                 continue
-            if subprocess.run(["/usr/bin/afinfo", str(source)], capture_output=True).returncode:
-                raise ValueError(f"macOS could not read this audio file: {source}")
+            check_clip(source, decoder)
             paths[PACK / "sounds" / name] = source
         if missing:
             raise ValueError("Missing audio files in " + str(folder) + ": " + ", ".join(missing))
         birthday = folder / runtime["BIRTHDAY"]
         if birthday.is_file():
-            if subprocess.run(["/usr/bin/afinfo", str(birthday)], capture_output=True).returncode:
-                raise ValueError(f"macOS could not read this audio file: {birthday}")
+            check_clip(birthday, decoder)
             paths[BIRTHDAY] = birthday
     # UserPromptSubmit pairs a user turn with Stop even without the optional WAV.
     return paths, list(runtime["EVENTS"])
@@ -200,9 +253,19 @@ def owned_asset(name):
             (p.parent == PACK / "sounds" and p.suffix == ".mp3"))
 
 
+def report(message):
+    # A caller importing run() may redirect stdout to a legacy Windows code page.
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        print(message.encode("ascii", "backslashreplace").decode("ascii"))
+
+
 def run(home, uninstall, folder, replay=False):
     if uninstall and replay:
         raise ValueError("--replay cannot be used with --uninstall.")
+    if WINDOWS and replay:
+        raise ValueError("--replay requires macOS 14 or later. Omit it for Windows sound hooks.")
     manifest_data = read(target(home, MANIFEST))
     old = json.loads(manifest_data) if manifest_data is not None else {}
     if manifest_data is not None and (not isinstance(old, dict) or old.get("version") != 1):
@@ -242,7 +305,7 @@ def run(home, uninstall, folder, replay=False):
         if current is not None and digest(current) != checksum:
             if rel in desired:
                 raise ValueError(f"Locally modified file. Move it aside before updating: {home / rel}")
-            print(f"Keeping locally modified file: {home / rel}")
+            report(f"Keeping locally modified file: {home / rel}")
         elif rel not in desired:
             changes[rel] = None
 
@@ -260,6 +323,11 @@ def run(home, uninstall, folder, replay=False):
 
     record = {"version": 1, "files": files, "audio": audio,
               "birthday": BIRTHDAY in desired or keep_birthday}
+    if audio and WINDOWS:
+        # Codex and the terminal used for installation may have different PATHs.
+        record["ffplay"] = windows_tool("ffplay.exe")
+        if subprocess.run([record["ffplay"], "-version"], capture_output=True).returncode:
+            raise ValueError("Cannot start ffplay.exe. Check your Windows FFmpeg installation.")
     if str(REPLAY) in files:
         # Only an explicit rebuild upgrades an atlas-only helper to synchronized playback.
         record["replay_protocol"] = 2 if replay else old.get("replay_protocol", 1)
@@ -267,8 +335,7 @@ def run(home, uninstall, folder, replay=False):
         config, hooks, raw = read_hooks(home)
         original_config = encoded(config)
         expected[HOOKS] = raw
-        command = [sys.executable, str(home / PACK / "usagi.py")]
-        requested = {event: shlex.join([*command, event]) for event in events}
+        requested = {event: hook_command(home / PACK / "usagi.py", event) for event in events}
         created_events = set(old.get("created_events", []))
         owned = edit_hooks(hooks, old.get("commands", {}), requested, created_events)
         created_hooks = old.get("created_hooks", raw is None)
@@ -298,9 +365,11 @@ def run(home, uninstall, folder, replay=False):
                 pass  # Keep directories that contain other files.
         print("Removed Usagi's registered hooks and installer-owned files.")
     elif audio:
-        print(f"Installed Usagi in {home}. Open /hooks in Codex CLI to review the sound hooks.")
+        report(f"Installed Usagi in {home}. Open /hooks in Codex CLI to review the sound hooks.")
     else:
-        print(f"Installed the Usagi pet in {home}. To add sounds, run: python3 install.py --sounds /path/to/mp3-folder")
+        add = (r'py -3 install.py --sounds "$HOME\Downloads\usagi-sounds"' if WINDOWS
+               else "python3 install.py --sounds /path/to/mp3-folder")
+        report(f"Installed the Usagi pet in {home}. To add sounds, run: {add}")
 
 
 def main():
@@ -324,15 +393,14 @@ def main():
         print("Usagi is not installed by this installer.")
         return
     home.mkdir(parents=True, exist_ok=True)
-    fd = os.open(home, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with install_lock(home):
         run(home, args.uninstall, folder, replay=args.replay)
-    finally:
-        os.close(fd)
 
 
 if __name__ == "__main__":
+    if WINDOWS:
+        # Redirected PowerShell output may otherwise use a legacy code page.
+        sys.stdout.reconfigure(encoding="utf-8")
     try:
         main()
     except (OSError, ValueError) as exc:
