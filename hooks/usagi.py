@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Play one Usagi cue for a Codex hook event on macOS."""
+"""Play one Usagi cue for a Codex hook event on macOS or Windows."""
 
 import argparse
 import hashlib
@@ -34,6 +34,7 @@ QUESTION_TOOLS = {"request_user_input", "request_user_input_async"}
 PACK = Path(__file__).resolve().parent
 SOUNDS = PACK / "sounds"
 DATABASE = PACK / "state" / "cues.sqlite3"
+WINDOWS = sys.platform == "win32"
 PLAYER = "/usr/bin/afplay"
 VOLUME = 0.45
 
@@ -75,6 +76,8 @@ def next_clip(db, available):
 
 def birthday_helper():
     """Return the verified replay command and its installed protocol version."""
+    if WINDOWS:
+        return None, None
     helper = PACK / "usagi-replay"
     atlas = PACK.parent / "pets/usagi/spritesheet.webp"
     try:
@@ -89,9 +92,39 @@ def birthday_helper():
         return None, None
 
 
+def playback_command(name, gain):
+    path = SOUNDS / name
+    if not WINDOWS:
+        return [PLAYER, "-v", gain, str(path)]
+    try:
+        player = Path(json.loads((PACK / "install.json").read_bytes())["ffplay"])
+        if not player.is_absolute() or player.name.lower() != "ffplay.exe" or not player.is_file():
+            raise FileNotFoundError(player)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise OSError("Cannot find ffplay.exe. Check PATH and rerun py -3 install.py.") from exc
+    return [str(player), "-nodisp", "-autoexit", "-nostats", "-loglevel", "error", "-vn", "-sn",
+            "-af", f"volume={gain}", "-protocol_whitelist", "file",
+            "-f", path.suffix[1:], "-i", str(path)]
+
+
 def launch(command):
-    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS
+               else {"start_new_session": True})
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE if WINDOWS else subprocess.DEVNULL, **options)
+
+
+def finish_windows_playback(player, name, timeout=None):
+    # ffplay can return zero even when decoding or opening the audio device failed.
+    try:
+        _, errors = player.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        player.kill()
+        player.communicate()
+        raise OSError(f"ffplay timed out playing {name}") from exc
+    if player.returncode or errors.strip():
+        detail = f"status {player.returncode}" if player.returncode else "playback error"
+        raise OSError(f"ffplay {detail} for {name}. Check the audio file and output device.")
 
 
 def try_replay(command):
@@ -157,6 +190,7 @@ def dispatch(event, payload):
         key = hashlib.sha256(content.encode()).hexdigest()
         lifetime = 3
 
+    player = None
     DATABASE.parent.mkdir(exist_ok=True)
     with closing(sqlite3.connect(str(DATABASE), timeout=1.5)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -207,7 +241,7 @@ def dispatch(event, payload):
             gain = playback_volume(name, completion=completion)
             file = str(SOUNDS / name)
             if not (birthday and protocol == 2 and try_replay([*helper, file, gain])):
-                launch([PLAYER, "-v", gain, file])
+                player = launch(playback_command(name, gain))
         except OSError:
             # Preserve the pending completion even if the birthday player fails.
             # Other failures roll back the claim or the attention rotation.
@@ -215,6 +249,10 @@ def dispatch(event, payload):
                 db.execute("DELETE FROM cues WHERE session=? AND kind=? AND turn=?", (session, event, key))
                 db.commit()
             raise
+    # The Windows hook runs asynchronously. Keep its child alive until playback
+    # finishes, but release SQLite first so the next event can claim its cue.
+    if WINDOWS and player is not None:
+        finish_windows_playback(player, name, timeout=8)
     if birthday and protocol == 1:
         try_replay(helper)
 
@@ -232,8 +270,13 @@ def main():
         return 0
     if args.preview:
         try:
-            return subprocess.run([PLAYER, "-v", playback_volume(args.preview),
-                                   str(SOUNDS / args.preview)]).returncode
+            command = playback_command(args.preview, playback_volume(args.preview))
+            if WINDOWS:
+                if not (SOUNDS / args.preview).is_file():
+                    raise FileNotFoundError(f"{args.preview} is not installed. Use --list to check clips.")
+                finish_windows_playback(launch(command), args.preview)
+                return 0
+            return subprocess.run(command).returncode
         except OSError as error:
             print("Usagi preview:", error, file=sys.stderr)
             return 1
@@ -242,7 +285,7 @@ def main():
         return 0  # Old hook registrations may still be draining after an upgrade.
 
     try:
-        payload = json.load(sys.stdin)
+        payload = json.load(sys.stdin.buffer)
         if isinstance(payload, dict):
             dispatch(args.event, payload)
     except (ValueError, OSError, sqlite3.Error) as error:

@@ -1,12 +1,14 @@
 # 치이카와 우사기 Codex 펫
 
+[macOS 펫 설치](#macos-펫-설치) · [macOS 음성 알림](#macos-음성-알림-설치) · [Windows 음성 알림](#windows-음성-알림)
+
 macOS에서 작업을 맡기면 생일요정 우사기가 지팡이를 휘두릅니다. 답변이 끝나 읽지 않은 결과가 있으면 우사기가 키보드를 두드립니다. 대기, 좌우 이동, 점프를 포함해 기본 동작 9개와 포인터를 따라보는 16방향 자세가 들어 있습니다.
 
 | 작업 중 | 읽지 않은 완료 결과 |
 | --- | --- |
 | ![지팡이를 휘두르는 생일요정 우사기](preview/working.gif) | ![키보드를 두드리는 우사기](preview/ready.gif) |
 
-## 펫 설치
+## macOS 펫 설치
 
 macOS용 ChatGPT 데스크톱 앱에서 Codex를 엽니다. 터미널에서 다음 세 줄을 실행합니다. Git과 Python 3.9 이상이 필요합니다.
 
@@ -20,7 +22,7 @@ python3 install.py
 
 이미 계정에 저장된 `Usagi`가 예전 동작을 보여준다면, 이 저장소를 연 Codex 채팅에 ‘현재 선택된 Usagi의 그림을 `pet/usagi/spritesheet.webp`로 업데이트해 줘’라고 요청합니다. 설치 명령은 이 Mac의 파일을 갱신하며, 계정에 저장된 펫의 그림은 별도로 갱신해야 합니다.
 
-## 음성 알림 설치
+## macOS 음성 알림 설치
 
 개인적으로 사용할 [MP3 12개](CREDITS.md#음성)를 한 폴더에 모읍니다. 원본 다운로드 파일명과 설치용 파일명을 모두 인식합니다. 메시지를 보낼 때 생일요정의 주문도 들으려면 [생일요정 음성 추가](#생일요정-음성-추가)를 먼저 따라 하세요. 공개 저장소에는 녹음 파일을 포함하지 않습니다.
 
@@ -94,6 +96,57 @@ python3.11 -m venv .venv-audio
 python3 install.py --sounds "$HOME/Downloads/usagi-clean"
 ```
 
+## Windows 음성 알림
+
+Windows에서 Codex가 PowerShell로 훅을 실행할 때 쓰는 음성 알림입니다. 설치기는 펫 파일도 함께 복사합니다. WSL은 지원 범위에 포함되지 않습니다. 생일요정 3회 재생과 드래그 도우미는 macOS 전용입니다.
+
+macOS에서 PowerShell로 훅을 실행하고 `ffplay`로 음원 13개를 무음 재생했습니다. Windows PC에서 Codex 알림이 실제 스피커로 들리는지는 아직 확인하지 못했습니다.
+
+### 준비
+
+[Python 3.9 이상](https://www.python.org/downloads/windows/)과 [FFmpeg Windows 빌드](https://www.gyan.dev/ffmpeg/builds/)가 필요합니다. WinGet을 사용한다면 PowerShell에서 다음 명령으로 FFmpeg를 설치합니다.
+
+```powershell
+winget install "FFmpeg (Essentials Build)"
+```
+
+새 PowerShell을 열고 세 명령 모두 버전을 출력하는지 확인합니다. 설치할 때는 `ffmpeg.exe`로 음원을 검사하고, 알림이 울릴 때는 `ffplay.exe`로 재생합니다.
+
+```powershell
+py -3 --version
+ffmpeg.exe -version
+ffplay.exe -version
+```
+
+`py`를 찾지 못하면 `python --version`으로 3.9 이상인지 확인한 뒤 아래 명령의 `py -3`을 `python`으로 바꿉니다.
+
+저장소를 클론하거나 ZIP을 풀고 `install.py`가 있는 폴더에서 PowerShell을 엽니다. 음원은 저장소에 포함되지 않습니다. [MP3 12개](CREDITS.md#음성)를 원본 파일명 그대로 `$HOME\Downloads\usagi-sounds` 폴더에 모읍니다.
+
+### 시작음 추가 (선택)
+
+메시지를 보낼 때 ‘우루유라 하잇 야하’를 들으려면 `birthday-spell-v2.wav`를 MP3와 같은 폴더에 둡니다. WAV가 없다면 [생일요정 원본 MP3](https://www.myinstants.com/en/instant/usagi-birthday-spell-28735/)를 다운로드 폴더에 저장하고 아래 명령으로 WAV를 만듭니다. 이 단계를 건너뛰어도 완료음과 권한·입력 요청 알림은 울립니다.
+
+```powershell
+py -3 -m pip install "numpy>=1.20"
+py -3 .\tools\prepare_birthday.py "$HOME\Downloads\usagi-birthday-spell.mp3" "$HOME\Downloads\usagi-sounds\birthday-spell-v2.wav"
+```
+
+### 설치와 미리 듣기
+
+```powershell
+py -3 .\install.py --sounds "$HOME\Downloads\usagi-sounds"
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { "$HOME\.codex" }
+$usagi = Join-Path $codexHome "chiikawa-usagi\usagi.py"
+py -3 $usagi --list
+py -3 $usagi --preview puriyaha.mp3
+```
+
+목록에 음원 12개가 보이면 설치가 끝났습니다. 시작음까지 넣었다면 13개입니다. 마지막 줄을 실행하면 ‘브리야하 이하’가 들립니다. 시작음은 `py -3 $usagi --preview birthday-spell-v2.wav`로 확인합니다.
+
+Codex CLI에서 `/hooks`를 열고 `usagi.py`를 실행하는 네 항목(`UserPromptSubmit`, `Stop`, `PermissionRequest`, `PreToolUse`)을 검토한 뒤 신뢰를 허용합니다. [OpenAI 훅 설정 안내](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
+
+미리 듣기만 되고 알림이 울리지 않으면 Codex와 PowerShell의 `CODEX_HOME`이 같은지, `/hooks`에서 새 명령을 신뢰했는지 확인합니다. 기존 음원을 유지하면서 코드나 재생기 경로를 갱신하려면 `py -3 .\install.py`를 실행합니다. 펫과 알림을 제거하려면 `py -3 .\install.py --uninstall`을 실행합니다.
+
 ## 어떤 소리가 나나요?
 
 메시지를 보낼 때마다 ‘우루유라 하잇 야하’(`birthday-spell-v2.wav`)가 한 번 나옵니다. 생일요정 WAV를 설치하지 않으면 시작음은 나오지 않습니다. [메시지 전송 이벤트](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)를 기준으로 재생하므로 펫을 숨겨도 소리가 날 수 있습니다.
@@ -104,7 +157,7 @@ Codex가 작업 권한을 요청하거나 입력 도구로 질문을 띄우면 �
 
 ‘우야이하’, ‘우라’, ‘허’를 무작위 순서로 한 번씩 재생합니다. 세 소리가 다 나오면 순서를 다시 섞고, 같은 소리가 연달아 나오지 않게 합니다. ‘우라’ 차례에는 일반 버전과 고음 버전을 번갈아 씁니다. 설치한 MP3 12개는 모두 `--preview`로 개별 재생할 수 있습니다.
 
-## 우사기를 드래그할 수 없을 때 (실험 기능)
+## macOS에서 우사기를 드래그할 수 없을 때 (실험 기능)
 
 우사기를 잡으려는데 뒤쪽 창이 클릭된다면 macOS용 임시 드래그 도우미를 시험할 수 있습니다. 기본 설치에는 포함되지 않습니다. Swift와 macOS 손쉬운 사용 권한이 필요합니다.
 
@@ -124,7 +177,7 @@ swift tools/UsagiWindowDrag.swift --until-hidden
 
 도우미는 드래그만 보완합니다. 애니메이션이 멈추는 문제와 클릭 메뉴는 별개입니다. 모의 드래그와 실제 창 탐지까지 확인했으며, 멈춘 펫을 마우스로 옮기는 동작은 아직 검증하지 못했습니다.
 
-## 설치 위치와 제거
+## macOS 설치 위치와 제거
 
 기본 설치 위치는 `~/.codex/pets/usagi/`와 `~/.codex/chiikawa-usagi/`입니다. `CODEX_HOME`을 설정했다면 그 폴더를 사용합니다. 음성 설치 시 `hooks.json`에 우사기 항목을 추가합니다.
 
