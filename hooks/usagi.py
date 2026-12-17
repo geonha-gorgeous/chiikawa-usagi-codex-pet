@@ -216,14 +216,22 @@ def dispatch(event, payload):
         if completion:
             # Stop and notify race for the same entry. Match on session alone
             # only if one of the two events has no turn ID.
-            claimed = db.execute("""DELETE FROM cues WHERE session=? AND kind='pending-completion'
-                                    AND (turn='' OR ?='' OR turn=?)""", (session, token, token))
+            match = """WHERE session=? AND kind='pending-completion'
+                       AND (turn='' OR ?='' OR turn=?)"""
+            if WINDOWS:
+                # A follow-up can reuse a turn ID. Only this attempt may undo its claim.
+                claim = "playing-completion:" + os.urandom(16).hex()
+                claimed = db.execute("UPDATE cues SET kind=? " + match, (claim, session, token, token))
+            else:
+                claimed = db.execute("DELETE FROM cues " + match, (session, token, token))
             if not claimed.rowcount:
                 return
             name = COMPLETION
         elif birthday:
             if session:
-                db.execute("DELETE FROM cues WHERE session=? AND kind='pending-completion'", (session,))
+                db.execute("""DELETE FROM cues WHERE session=?
+                              AND (kind='pending-completion' OR kind GLOB 'playing-completion:*')""",
+                           (session,))
                 db.execute("INSERT INTO cues VALUES (?, 'pending-completion', ?, ?)",
                            (session, token, now))
             if not (SOUNDS / BIRTHDAY).is_file():
@@ -249,10 +257,20 @@ def dispatch(event, payload):
                 db.execute("DELETE FROM cues WHERE session=? AND kind=? AND turn=?", (session, event, key))
                 db.commit()
             raise
-    # The Windows hook runs asynchronously. Keep its child alive until playback
-    # finishes, but release SQLite first so the next event can claim its cue.
-    if WINDOWS and player is not None:
-        finish_windows_playback(player, name, timeout=8)
+
+        if WINDOWS and player is not None:
+            db.commit()  # Release the write lock while ffplay runs.
+            try:
+                finish_windows_playback(player, name, timeout=8)
+            except OSError:
+                if completion:
+                    # A newer prompt removes this claim, making a late failure a no-op.
+                    db.execute("UPDATE cues SET kind='pending-completion' WHERE session=? AND kind=?",
+                               (session, claim))
+                    db.commit()
+                raise
+            if completion:
+                db.execute("DELETE FROM cues WHERE session=? AND kind=?", (session, claim))
     if birthday and protocol == 1:
         try_replay(helper)
 

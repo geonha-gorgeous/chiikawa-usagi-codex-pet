@@ -27,11 +27,15 @@ class WindowsIntegrationTest(unittest.TestCase):
             sounds.mkdir()
             env = dict(os.environ, CODEX_HOME=str(home), SDL_AUDIODRIVER="dummy")
 
-            def run(*args, payload=None):
+            def run(*args, payload=None, expect_playback_error=False):
                 result = subprocess.run(args, cwd=tmp, env=env, input=payload or b"",
                                         capture_output=True, timeout=45)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stderr.strip(), b"")
+                if expect_playback_error:
+                    self.assertIn(b"Usagi sound: ffplay", result.stderr)
+                    self.assertIn(b"puriyaha.mp3", result.stderr)
+                else:
+                    self.assertEqual(result.stderr.strip(), b"")
 
             wav = sounds / "birthday-spell-v2.wav"
             mp3 = Path(tmp) / "silent.mp3"
@@ -53,19 +57,34 @@ class WindowsIntegrationTest(unittest.TestCase):
             hooks = registered["hooks"]
             self.assertEqual(hooks["Stop"][0], other)
             pack = home / "chiikawa-usagi"
-            for event, pending, alerts in (("UserPromptSubmit", 1, 0), ("PermissionRequest", 1, 1),
-                                           ("PreToolUse", 1, 2), ("Stop", 0, 2), ("Stop", 0, 2)):
+
+            def check_event(event, pending, alerts, *, expect_playback_error=False):
                 handler = hooks[event][-1]["hooks"][0]
                 self.assertTrue(handler["async"])
                 data = {"session_id": "세션", "turn_id": "turn", "hook_event_name": event,
                         "tool_name": "request_user_input", "tool_use_id": event}
                 run(POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", handler["command"],
-                    payload=json.dumps(data, ensure_ascii=False).encode("utf-8"))
+                    payload=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                    expect_playback_error=expect_playback_error)
                 with closing(sqlite3.connect(pack / "state/cues.sqlite3")) as db:
                     count = db.execute("SELECT COUNT(*) FROM cues WHERE session=? "
                                        "AND kind='pending-completion'", ("세션",)).fetchone()[0]
                     self.assertEqual(count, pending)
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM rotation").fetchone()[0], alerts)
+
+            check_event("UserPromptSubmit", 1, 0)
+            check_event("PermissionRequest", 1, 1)
+            check_event("PreToolUse", 1, 2)
+            # Keep the file present so the failure happens in ffplay after launch.
+            completion = pack / "sounds" / "puriyaha.mp3"
+            completion.write_bytes(b"invalid mp3")
+            check_event("Stop", 1, 2, expect_playback_error=True)
+            shutil.copyfile(mp3, completion)
+            check_event("Stop", 0, 2)
+            # A duplicate must not invoke ffplay even when the clip breaks again.
+            completion.write_bytes(b"invalid mp3")
+            check_event("Stop", 0, 2)
+            shutil.copyfile(mp3, completion)
 
             for clip in (wav.name, "puriyaha.mp3"):
                 run(sys.executable, pack / "usagi.py", "--preview", clip)
