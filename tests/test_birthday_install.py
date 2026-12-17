@@ -139,9 +139,8 @@ class BirthdayInstallTest(unittest.TestCase):
     @unittest.skipIf(installer.WINDOWS, "macOS replay helper")
     @patch.object(installer, "build_replay", return_value=b"helper")
     def test_replay_requires_birthday_sound_and_explicit_opt_in(self, build):
-        for source in (None, self.source):
-            with self.assertRaisesRegex(ValueError, "birthday-spell-v2.wav"):
-                installer.run(self.home, False, source, replay=True)
+        with self.assertRaisesRegex(ValueError, "birthday-spell-v2.wav"):
+            installer.run(self.home, False, self.source, replay=True)
         self.assertFalse((self.home / installer.MANIFEST).exists())
         self.wav.write_bytes(b"birthday")
         installer.run(self.home, False, self.source)

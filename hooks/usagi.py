@@ -92,12 +92,42 @@ def birthday_helper():
         return None, None
 
 
+def windows_media_command(path, gain):
+    """Play a bundled local file through Windows PowerShell's WPF media player."""
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if not powershell.is_absolute() or not powershell.is_file():
+        raise OSError("Cannot find Windows PowerShell. Install FFmpeg with ffplay and rerun install.py.")
+    # Path.as_uri percent-encodes quotes, spaces and PowerShell metacharacters.
+    # Use a dispatcher so the async hook stays alive until playback actually ends.
+    uri = path.as_uri().replace("'", "%27")
+    script = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore
+$player = [System.Windows.Media.MediaPlayer]::new()
+$frame = [System.Windows.Threading.DispatcherFrame]::new()
+$script:played = $false
+$player.add_MediaEnded({{ $script:played = $true; $frame.Continue = $false }})
+$player.add_MediaFailed({{ $frame.Continue = $false }})
+try {{
+    $player.Volume = {float(gain):.6f}
+    $player.Open([Uri]::new('{uri}'))
+    $player.Play()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}} finally {{ $player.Close() }}
+if (-not $script:played) {{ exit 1 }}
+"""
+    return [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-Command", script]
+
+
 def playback_command(name, gain):
     path = SOUNDS / name
     if not WINDOWS:
         return [PLAYER, "-v", gain, str(path)]
     try:
-        player = Path(json.loads((PACK / "install.json").read_bytes())["ffplay"])
+        record = json.loads((PACK / "install.json").read_bytes())
+        if isinstance(record, dict) and record.get("windows_player") == "wpf":
+            return windows_media_command(path, gain)
+        player = Path(record["ffplay"])
         if not player.is_absolute() or player.name.lower() != "ffplay.exe" or not player.is_file():
             raise FileNotFoundError(player)
     except (KeyError, TypeError, ValueError, OSError) as exc:
@@ -116,15 +146,17 @@ def launch(command):
 
 def finish_windows_playback(player, name, timeout=None):
     # ffplay can return zero even when decoding or opening the audio device failed.
+    native = isinstance(player.args, list) and Path(player.args[0]).name.lower() == "powershell.exe"
+    engine = "Windows Media" if native else "ffplay"
     try:
         _, errors = player.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         player.kill()
         player.communicate()
-        raise OSError(f"ffplay timed out playing {name}") from exc
+        raise OSError(f"{engine} timed out playing {name}") from exc
     if player.returncode or errors.strip():
         detail = f"status {player.returncode}" if player.returncode else "playback error"
-        raise OSError(f"ffplay {detail} for {name}. Check the audio file and output device.")
+        raise OSError(f"{engine} {detail} for {name}. Check the audio file and output device.")
 
 
 def try_replay(command):
@@ -259,7 +291,7 @@ def dispatch(event, payload):
             raise
 
         if WINDOWS and player is not None:
-            db.commit()  # Release the write lock while ffplay runs.
+            db.commit()  # Release the write lock during playback.
             try:
                 finish_windows_playback(player, name, timeout=8)
             except OSError:
@@ -292,7 +324,7 @@ def main():
             if WINDOWS:
                 if not (SOUNDS / args.preview).is_file():
                     raise FileNotFoundError(f"{args.preview} is not installed. Use --list to check clips.")
-                finish_windows_playback(launch(command), args.preview)
+                finish_windows_playback(launch(command), args.preview, timeout=8)
                 return 0
             return subprocess.run(command).returncode
         except OSError as error:
