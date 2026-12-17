@@ -17,6 +17,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent
+BUNDLE = ROOT / "sounds"
 WINDOWS = sys.platform == "win32"
 PACK = Path("chiikawa-usagi")
 PET = Path("pets/usagi")
@@ -166,7 +167,18 @@ def assets(folder, audio):
     script = ROOT / "hooks/usagi.py"
     runtime = runpy.run_path(str(script))
     paths[PACK / "usagi.py"] = script
-    if folder is not None:
+    if folder == BUNDLE:
+        # Validate exactly the shipped files even on Windows without FFmpeg.
+        hashes = json.loads((folder / "sha256.json").read_bytes())
+        if not isinstance(hashes, dict) or set(hashes) != set(runtime["ALL_CLIPS"]):
+            raise ValueError("Incomplete sound pack manifest. Download the full repository again.")
+        for name in runtime["ALL_CLIPS"]:
+            path = folder / name
+            data = read(path)
+            if not data or digest(data) != hashes[name]:
+                raise ValueError(f"Missing or damaged bundled audio: {name}. Download the full repository again.")
+            paths[PACK / "sounds" / name] = data
+    elif folder is not None:
         decoder = windows_tool("ffmpeg.exe") if WINDOWS else None
         aliases = {v: k for k, v in json.loads((ROOT / "tools/sound-filenames.json").read_bytes()).items()}
         missing = []
@@ -261,7 +273,7 @@ def report(message):
         print(message.encode("ascii", "backslashreplace").decode("ascii"))
 
 
-def run(home, uninstall, folder, replay=False):
+def run(home, uninstall, folder, replay=False, *, pet_only=False):
     if uninstall and replay:
         raise ValueError("--replay cannot be used with --uninstall.")
     if WINDOWS and replay:
@@ -274,6 +286,11 @@ def run(home, uninstall, folder, replay=False):
         print("Usagi is not installed by this installer.")
         return
     had_audio = old.get("audio", False)
+    if pet_only and (had_audio or replay):
+        raise ValueError("--pet-only is for fresh pet installs without sound hooks or replay.")
+    # A pre-bundle installation may contain user-supplied audio. Preserve it on upgrade.
+    if not uninstall and not pet_only and folder is None and (not had_audio or old.get("bundled")):
+        folder = BUNDLE
     audio = not uninstall and (folder is not None or had_audio)
     keep_birthday = audio and old.get("birthday", False) and target(home, BIRTHDAY).is_file()
     desired, events = ({}, []) if uninstall else assets(folder, audio)
@@ -310,7 +327,7 @@ def run(home, uninstall, folder, replay=False):
             changes[rel] = None
 
     for rel, source in desired.items():
-        data = source if rel == REPLAY else source.read_bytes()
+        data = source if isinstance(source, bytes) else source.read_bytes()
         current = read(target(home, rel))
         if current is not None and str(rel) not in previous_files:
             if rel == REPLAY:
@@ -321,13 +338,19 @@ def run(home, uninstall, folder, replay=False):
         files[str(rel)] = digest(data)
         changes[rel] = data
 
-    record = {"version": 1, "files": files, "audio": audio,
+    record = {"version": 1, "files": files, "audio": audio, "bundled": folder == BUNDLE,
               "birthday": BIRTHDAY in desired or keep_birthday}
     if audio and WINDOWS:
         # Codex and the terminal used for installation may have different PATHs.
-        record["ffplay"] = windows_tool("ffplay.exe")
-        if subprocess.run([record["ffplay"], "-version"], capture_output=True).returncode:
-            raise ValueError("Cannot start ffplay.exe. Check your Windows FFmpeg installation.")
+        try:
+            player = windows_tool("ffplay.exe")
+            if subprocess.run([player, "-version"], capture_output=True).returncode:
+                raise ValueError("Cannot start ffplay.exe. Check your Windows FFmpeg installation.")
+            record["ffplay"] = player
+        except (ValueError, OSError):
+            if not record["bundled"]:
+                raise
+            record["windows_player"] = "wpf"
     if str(REPLAY) in files:
         # Only an explicit rebuild upgrades an atlas-only helper to synchronized playback.
         record["replay_protocol"] = 2 if replay else old.get("replay_protocol", 1)
@@ -365,16 +388,17 @@ def run(home, uninstall, folder, replay=False):
                 pass  # Keep directories that contain other files.
         print("Removed Usagi's registered hooks and installer-owned files.")
     elif audio:
-        report(f"Installed Usagi in {home}. Open /hooks in Codex CLI to review the sound hooks.")
+        source = "13 bundled clips" if record["bundled"] else "custom audio"
+        report(f"Installed Usagi with {source} in {home}. Open /hooks in Codex CLI to review the sound hooks.")
     else:
-        add = (r'py -3 install.py --sounds "$HOME\Downloads\usagi-sounds"' if WINDOWS
-               else "python3 install.py --sounds /path/to/mp3-folder")
+        add = "py -3 install.py" if WINDOWS else "python3 install.py"
         report(f"Installed the Usagi pet in {home}. To add sounds, run: {add}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pet-only", action="store_true", help="install just the pet on a fresh setup")
     mode.add_argument("--sounds", type=Path, metavar="DIR",
                       help="import 12 MP3 files and optional birthday-spell-v2.wav")
     mode.add_argument("--uninstall", action="store_true", help="remove this installation")
@@ -384,8 +408,6 @@ def main():
     if args.replay and args.uninstall:
         parser.error("--replay cannot be used with --uninstall")
     folder = args.sounds.expanduser().resolve() if args.sounds else None
-    if not args.uninstall and folder is None and any((ROOT / "sounds").glob("*.mp3")):
-        folder = ROOT / "sounds"
     if folder is not None and not folder.is_dir():
         raise ValueError(f"Audio folder does not exist: {folder}")
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
@@ -394,7 +416,7 @@ def main():
         return
     home.mkdir(parents=True, exist_ok=True)
     with install_lock(home):
-        run(home, args.uninstall, folder, replay=args.replay)
+        run(home, args.uninstall, folder, replay=args.replay, pet_only=args.pet_only)
 
 
 if __name__ == "__main__":

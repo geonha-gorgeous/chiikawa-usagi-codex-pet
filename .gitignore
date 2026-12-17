@@ -4,4 +4,20 @@ __pycache__/
 .venv*/
 *.mp3
 *.wav
-/sounds/
+/sounds/*
+
+# Track only the reviewed sound pack. Keep local recordings and scratch files out.
+!/sounds/sha256.json
+!/sounds/birthday-spell-v2.wav
+!/sounds/bryy.mp3
+!/sounds/fight.mp3
+!/sounds/haiyaha.mp3
+!/sounds/huh.mp3
+!/sounds/puriyaha.mp3
+!/sounds/sniff.mp3
+!/sounds/unayaha.mp3
+!/sounds/ura.mp3
+!/sounds/wula-high.mp3
+!/sounds/wulala.mp3
+!/sounds/wuyayiha.mp3
+!/sounds/yaha-long.mp3

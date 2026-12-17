@@ -1,9 +1,11 @@
 """Exercise the installed Windows hooks in PowerShell with silent, generated audio."""
 
 from contextlib import closing
+import ctypes
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -16,9 +18,50 @@ ROOT = Path(__file__).resolve().parents[1]
 POWERSHELL = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
 
 
+@unittest.skipUnless(sys.platform == "win32", "Requires Windows PowerShell and WPF")
+class WindowsBundledTest(unittest.TestCase):
+    def test_without_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "우사기's $HOME & Codex"
+            env = dict(os.environ, CODEX_HOME=str(home), PATH=os.environ["SystemRoot"])
+            install = (sys.executable, ROOT / "install.py")
+            subprocess.run(install, cwd=tmp, env=env, check=True, capture_output=True, timeout=30)
+            pack = home / "chiikawa-usagi"
+            self.assertEqual(json.loads((pack / "install.json").read_bytes())["windows_player"], "wpf")
+            hook = runpy.run_path(str(pack / "usagi.py"))
+            devices = ctypes.windll.winmm.waveOutGetNumDevs()
+            # Exercise both bundled formats with no audible output. SDL's dummy
+            # driver applies to ffplay only, not the native Windows media player.
+            for name in (hook["BIRTHDAY"], hook["COMPLETION"]):
+                command = hook["playback_command"](name, "0")
+                self.assertEqual(Path(command[0]).name.lower(), "powershell.exe")
+                result = subprocess.run(command, cwd=tmp, env=env, capture_output=True, timeout=8)
+                # Server VMs can have no audio output. Require a specific device
+                # failure there; a bad URI, format or script must still fail CI.
+                if devices == 0 and result.returncode == 1 and result.stderr.strip() == b"WPF HRESULT 0xC00D11BA":
+                    print(f"{name}: WPF reported no sound device (0xC00D11BA)")
+                else:
+                    self.assertEqual(result.returncode, 0, (name, devices, result.stderr))
+                    print(f"{name}: WPF MediaEnded")
+            subprocess.run([*install, "--uninstall"], cwd=tmp, env=env, check=True, capture_output=True)
+            self.assertFalse(pack.exists())
+
+
 @unittest.skipUnless(sys.platform == "win32" and POWERSHELL and shutil.which("ffmpeg.exe")
                      and shutil.which("ffplay.exe"), "Requires Windows, PowerShell and FFmpeg with ffplay")
 class WindowsIntegrationTest(unittest.TestCase):
+    def test_bundled_previews(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "우사기's Codex"
+            env = dict(os.environ, CODEX_HOME=str(home), SDL_AUDIODRIVER="dummy")
+            script = home / "chiikawa-usagi/usagi.py"
+            subprocess.run([sys.executable, ROOT / "install.py"], env=env, check=True, capture_output=True)
+            listing = subprocess.check_output([sys.executable, script, "--list"], env=env).splitlines()
+            self.assertEqual(len(listing), 13)
+            for clip in listing:
+                subprocess.run([sys.executable, script, "--preview", clip.decode("ascii")],
+                               env=env, capture_output=True, check=True, timeout=15)
+
     def test_install_powershell_hooks_preview_and_remove(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "우사기's Codex"
