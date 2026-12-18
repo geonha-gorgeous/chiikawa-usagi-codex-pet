@@ -26,7 +26,7 @@ python3 install.py
 
 ### Windows 설치
 
-Windows용 Python과 PowerShell을 사용합니다. WSL은 지원하지 않습니다.
+Windows에서는 FFmpeg를 따로 설치하지 않아도 기본 음원 13개를 모두 재생할 수 있습니다. Windows용 Python 3.9 이상과 PowerShell을 사용하세요. WSL은 지원하지 않습니다.
 
 ```powershell
 git clone https://github.com/geonha-gorgeous/chiikawa-usagi-codex-pet.git
@@ -34,7 +34,9 @@ cd chiikawa-usagi-codex-pet
 py -3 .\install.py
 ```
 
-`py`가 없으면 `python --version`으로 버전을 확인한 뒤 `python .\install.py`를 실행합니다. 설치기는 `ffplay.exe`를 찾으면 해당 프로그램을 사용합니다. 없으면 Windows PowerShell의 [미디어 재생 기능](https://learn.microsoft.com/en-us/dotnet/api/system.windows.media.mediaplayer)으로 동봉 음원을 재생합니다. 펫 파일도 복사하지만 생일요정 3회 재생과 드래그 도우미는 macOS 전용입니다.
+`py`가 없으면 `python --version`으로 버전을 확인한 뒤 `python .\install.py`를 실행합니다. 펫 파일도 함께 설치됩니다. 생일요정 3회 재생과 드래그 도우미는 macOS 전용입니다.
+
+설치기는 기본 음원을 재생할 프로그램으로 `ffplay.exe`를 우선 선택합니다. 설치 시 `ffplay.exe`가 없거나 실행되지 않으면 Windows PowerShell의 [미디어 재생 기능](https://learn.microsoft.com/en-us/dotnet/api/system.windows.media.mediaplayer)을 사용합니다. [직접 준비한 음원을 가져올 때](#업데이트와-음원-교체)는 FFmpeg가 필요합니다.
 
 ### Codex에서 알림 허용
 
@@ -68,7 +70,7 @@ py -3 $usagi --preview puriyaha.mp3
 
 기본 설치라면 음원 13개가 보이고 마지막 명령에서 ‘브리야하 이하’가 들립니다. 미리 듣기만 되고 알림이 울리지 않으면 Codex와 터미널의 `CODEX_HOME`이 같은지, `/hooks`에서 네 항목을 허용했는지 확인합니다.
 
-Windows 기본 재생기가 작동하지 않으면 `ffmpeg.exe`와 `ffplay.exe`가 포함된 [FFmpeg Windows 빌드](https://www.gyan.dev/ffmpeg/builds/)를 설치합니다. 새 PowerShell에서 `ffplay.exe -version`을 확인하고 설치 명령을 다시 실행합니다.
+Windows PowerShell에서 기본 음원 미리 듣기가 작동하지 않으면 `ffplay.exe`가 포함된 [FFmpeg Windows 빌드](https://www.gyan.dev/ffmpeg/builds/)를 설치해 재생기를 바꿀 수 있습니다. 이 경우 새 PowerShell에서 `ffplay.exe -version`을 확인하고 설치 명령을 다시 실행합니다.
 
 ## 어떤 소리가 나나요?
 
@@ -121,7 +123,9 @@ python3 install.py --replay
 
 새 버전을 받은 뒤 설치 명령을 다시 실행하세요. 이전에 직접 지정한 음원은 유지합니다. 동봉 음원 13개로 바꾸려면 저장소 폴더에서 Mac은 `python3 install.py --sounds ./sounds`, Windows는 `py -3 .\install.py --sounds .\sounds`를 실행합니다.
 
-다른 음원을 쓰려면 [출처 표](CREDITS.md#음성)의 MP3 12개를 한 폴더에 준비합니다. 원본 파일명과 설치용 파일명을 모두 인식합니다. 시작음은 같은 폴더에 `birthday-spell-v2.wav`를 넣습니다. Windows에서 직접 준비한 음원을 쓰려면 FFmpeg와 ffplay가 필요합니다.
+다른 음원을 쓰려면 [출처 표](CREDITS.md#음성)의 MP3 12개를 한 폴더에 준비합니다. 원본 파일명과 설치용 파일명을 모두 인식합니다. 시작음은 같은 폴더에 `birthday-spell-v2.wav`를 넣습니다.
+
+Windows에서 `--sounds`로 직접 준비한 음원을 가져오려면 검사에 `ffmpeg.exe`, 재생에 `ffplay.exe`가 필요합니다. 저장소의 기본 음원으로 돌아갈 때는 두 프로그램이 필요 없습니다.
 
 | 환경 | 직접 준비한 음원 설치 | 펫과 음성 훅 제거 |
 | --- | --- | --- |
