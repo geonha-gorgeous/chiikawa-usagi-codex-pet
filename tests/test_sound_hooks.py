@@ -2,6 +2,7 @@ import importlib.util
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -428,7 +429,7 @@ class SoundHooksTest(unittest.TestCase):
                 usagi.dispatch("PreToolUse", payload)
         expected = [str(helper), str(atlas), str(custom), "0.45"]
         self.assertEqual([c.args[0] for c in self.play.call_args_list], [expected, expected])
-        with sqlite3.connect(usagi.DATABASE) as db:
+        with closing(sqlite3.connect(usagi.DATABASE)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM rotation").fetchone()[0], 0)
         usagi.dispatch("PermissionRequest", {"session_id": "q"})
         self.assertIn(Path(self.play.call_args.args[0][-1]).name, usagi.ATTENTION)
