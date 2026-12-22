@@ -5,6 +5,8 @@ on:
     paths:
       - install.py
       - hooks/usagi.py
+      - hooks/UsagiQuestion.cs
+      - pet/usagi/waiting.png
       - tools/sound-filenames.json
       - sounds/**
       - tests/**.py
@@ -38,7 +40,7 @@ jobs:
         run: |
           python -m unittest discover -s tests -v 2>&1 | Tee-Object -Variable results
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($test in @('test_install_powershell_hooks_preview_and_remove', 'test_without_ffmpeg', 'test_bundled_previews')) {
+          foreach ($test in @('test_install_powershell_hooks_preview_and_remove', 'test_without_ffmpeg', 'test_bundled_previews', 'test_offscreen_question_replay')) {
             if (!($results -match "^$test .* ok$")) {
               throw "The Windows integration test $test did not pass."
             }

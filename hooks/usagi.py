@@ -145,6 +145,122 @@ def playback_command(name, gain):
             "-f", path.suffix[1:], "-i", str(path)]
 
 
+def windows_question_command(*, offscreen=False):
+    """Use only the helper and sprite strip recorded by the opt-in installer."""
+    if not WINDOWS:
+        return None
+    try:
+        record = json.loads((PACK / "install.json").read_bytes())
+        if not isinstance(record, dict) or record.get("windows_question_replay") is not True:
+            return None
+        paths = [PACK / "UsagiQuestion.cs", PACK / "waiting.png"]
+        for path in paths:
+            expected = record["files"][str(Path("chiikawa-usagi") / path.name)]
+            if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                return None
+        shell = Path(os.environ.get("SystemRoot", "")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        if not shell.is_absolute() or not shell.is_file():
+            return None
+        source, sheet = [p.as_uri().replace("'", "%27") for p in paths]
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+    # Use framework assemblies already present with Windows PowerShell.
+    mode = "$true" if offscreen else "$false"
+    script = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName WindowsBase,PresentationCore,PresentationFramework,UIAutomationTypes,UIAutomationClient,System.Xaml
+$refs = @('System.dll', 'System.Core.dll',
+    [System.Windows.Rect].Assembly.Location, [System.Windows.Media.Visual].Assembly.Location,
+    [System.Windows.Window].Assembly.Location, [System.Windows.Automation.ControlType].Assembly.Location,
+    [System.Windows.Automation.AutomationElement].Assembly.Location, [System.Xaml.XamlReader].Assembly.Location)
+Add-Type -LiteralPath ([uri]'{source}').LocalPath -ReferencedAssemblies $refs
+exit ([UsagiQuestion]::Run(([uri]'{sheet}').LocalPath, {mode}))
+"""
+    return [str(shell), "-NoProfile", "-NoLogo", "-NonInteractive", "-STA", "-Command", script]
+
+
+def play_windows_question(db, generation, command, audio):
+    """Read timing signals from the panel. Never hold a database write lock while playing."""
+    import queue
+    import threading
+
+    def active():
+        return db.execute("SELECT 1 FROM cues WHERE kind='windows-question' AND turn=?",
+                          (generation,)).fetchone() is not None
+
+    def single():
+        if active():
+            finish_windows_playback(launch(audio), QUESTION, timeout=5)
+
+    try:
+        panel = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    except OSError:
+        single()
+        return
+
+    events = queue.Queue()
+
+    def read_events():
+        try:
+            for line in panel.stdout:
+                events.put(line.strip())
+        finally:
+            events.put(None)
+
+    reader = threading.Thread(target=read_events, daemon=True)
+    player = None
+    started = None
+    repeated = False
+    cancelled = False
+    try:
+        reader.start()
+        # Leave time for one audio fallback if UI Automation hangs. The hook
+        # has a 10 s budget including both process launches.
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            if not active():
+                return
+            try:
+                event = events.get(timeout=0.075)
+            except queue.Empty:
+                continue
+            if event is None:
+                break
+            if event == b"cancel":
+                cancelled = True
+                return
+            if not active():
+                return
+            if event == b"cue 0" and started is None:
+                player = launch(audio)
+                started = time.monotonic()
+                deadline = started + 6.3
+            elif (event == b"cue 1" and started is not None and not repeated
+                  and time.monotonic() - started >= 2.5 and player.poll() is not None):
+                finish_windows_playback(player, QUESTION, timeout=1)
+                player = launch(audio)
+                repeated = True
+    finally:
+        if panel.poll() is None:
+            panel.kill()
+        panel.wait()
+        reader.join(timeout=0.3)
+        panel.stdout.close()
+        if player is not None and player.poll() is None:
+            if cancelled or not active():
+                player.kill()
+                player.communicate()
+                player = None
+            else:
+                finish_windows_playback(player, QUESTION, timeout=1)
+                player = None
+    if started is None:
+        single()
+    elif player is not None:
+        finish_windows_playback(player, QUESTION, timeout=1)
+
+
 def launch(command):
     options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS
                else {"start_new_session": True})
@@ -235,6 +351,7 @@ def dispatch(event, payload):
         key = hashlib.sha256(content.encode()).hexdigest()
         lifetime = 3
 
+    replay = windows_question_command() if WINDOWS and question else None
     player = None
     DATABASE.parent.mkdir(exist_ok=True)
     with closing(sqlite3.connect(str(DATABASE), timeout=1.5)) as db, db:
@@ -256,6 +373,10 @@ def dispatch(event, payload):
                 return
             db.execute("INSERT OR REPLACE INTO cues VALUES (?, ?, ?, ?)",
                        (session, event, key, now))
+
+        if WINDOWS and (birthday or question):
+            # A new prompt or question retires only the current question panel.
+            db.execute("DELETE FROM cues WHERE kind='windows-question'")
 
         token = hashlib.sha256(turn.encode()).hexdigest() if turn else ""
         if completion:
@@ -297,6 +418,13 @@ def dispatch(event, payload):
         try:
             gain = playback_volume(name, completion=completion)
             file = str(SOUNDS / name)
+            if replay and name == QUESTION:
+                generation = os.urandom(16).hex()
+                audio = playback_command(name, gain)
+                db.execute("INSERT INTO cues VALUES ('', 'windows-question', ?, ?)", (generation, now))
+                db.commit()
+                play_windows_question(db, generation, replay, audio)
+                return
             if not (synchronized and try_replay([*helper, file, gain])):
                 player = launch(playback_command(name, gain))
         except OSError:

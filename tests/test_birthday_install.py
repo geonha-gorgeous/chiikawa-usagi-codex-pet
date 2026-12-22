@@ -133,7 +133,7 @@ class BirthdayInstallTest(unittest.TestCase):
         self.assertFalse((home / installer.PACK).exists())
 
     @patch.object(installer, "WINDOWS", True)
-    def test_windows_missing_player_or_mac_replay_leaves_home_untouched(self):
+    def test_windows_missing_custom_player_leaves_home_untouched(self):
         def missing_player(name):
             if name == "ffplay.exe":
                 raise ValueError("Missing ffplay.exe")
@@ -142,8 +142,6 @@ class BirthdayInstallTest(unittest.TestCase):
         installer.windows_tool.side_effect = missing_player
         with self.assertRaisesRegex(ValueError, "ffplay.exe"):
             installer.run(self.home, False, self.source)
-        with self.assertRaisesRegex(ValueError, "macOS"):
-            installer.run(self.home, False, self.source, replay=True)
         self.assertEqual(self.prompts(), [self.external])
         self.assertFalse((self.home / installer.MANIFEST).exists())
 
