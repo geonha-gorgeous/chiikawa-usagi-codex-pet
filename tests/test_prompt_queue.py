@@ -103,7 +103,27 @@ for (_, gain, clip, ms) in expected {
     precondition(played == (clip == 7 ? [0, 3000] : [0]))
     precondition(v.starts - previous == played.count)
 }
-precondition(!q.takeNext())
+// A question can arrive just after the fairy panel closes. The prior owner
+// must keep the queue until it has finished checking the native pet.
+precondition(v.row == 7)
+for check in [0.04, 0.46] {
+    precondition(!q.takeNext(keepIfEmpty: true))
+    precondition(q.handoff(elapsed: 0.0) == .wait)
+    let late = Process()
+    late.executableURL = URL(fileURLWithPath: args[0])
+    late.arguments = ["atlas", URL(fileURLWithPath: "red-yaha.wav").path, "0.45"]
+    try late.run()
+    late.waitUntilExit()
+    precondition(late.terminationStatus == 8)
+    precondition(q.handoff(elapsed: check) == .play)
+    precondition(v.row == 6 && v.milliseconds == 6000)
+    let count = v.starts
+    v.start()
+    for n in 1..<v.loops { v.repeatIfDue(afterLoops: n) }
+    precondition(v.starts == count + 2)
+}
+precondition(q.handoff(elapsed: 0.459) == .wait)
+precondition(q.handoff(elapsed: 0.46) == .complete)
 precondition(!FileManager.default.fileExists(atPath: ReplayQueue.currentPath()!))
 """
 
