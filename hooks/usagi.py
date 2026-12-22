@@ -61,18 +61,24 @@ def next_clip(db, available):
     played = {row[0] for row in db.execute("SELECT voice FROM voice_round")}
     remaining = [voice for voice in available if voice not in played]
     if not remaining:
-        db.execute("DELETE FROM voice_round")
         remaining = list(available)
     if history and len(remaining) > 1:
         last = max(history, key=history.get)
         remaining = [voice for voice in remaining if last not in VOICES[voice]]
     voice = random.choice(remaining)
     clips = available[voice]
-    name = min(clips, key=lambda clip: history.get(clip, 0))
-    db.execute("INSERT INTO voice_round VALUES (?)", (voice,))
-    db.execute("INSERT OR REPLACE INTO rotation VALUES (?, ?)",
-               (name, max(history.values(), default=0) + 1))
-    return name
+    return min(clips, key=lambda clip: history.get(clip, 0))
+
+
+def record_clip(db, available, name):
+    """Advance the current round without overwriting intervening permission cues."""
+    played = {row[0] for row in db.execute("SELECT voice FROM voice_round")}
+    if played.issuperset(available):
+        db.execute("DELETE FROM voice_round")
+    voice = next(voice for voice, clips in available.items() if name in clips)
+    db.execute("INSERT OR IGNORE INTO voice_round VALUES (?)", (voice,))
+    db.execute("""INSERT OR REPLACE INTO rotation
+                  SELECT ?, COALESCE(MAX(last_play), 0) + 1 FROM rotation""", (name,))
 
 
 def replay_helper():
@@ -179,18 +185,47 @@ exit ([UsagiQuestion]::Run(([uri]'{sheet}').LocalPath, {mode}))
     return [str(shell), "-NoProfile", "-NoLogo", "-NonInteractive", "-STA", "-Command", script]
 
 
-def play_windows_question(db, generation, command, audio):
-    """Read timing signals from the panel. Never hold a database write lock while playing."""
-    import queue
-    import threading
+def play_windows_question(db, session, key, name, gain, panel):
+    """Allow redelivery only if this question failed before its first successful cue."""
+    generation = os.urandom(16).hex()
+    db.execute("INSERT INTO cues VALUES ('', 'windows-question', ?, ?)", (generation, time.time()))
+    db.commit()  # Other hooks must be able to cancel playback while we wait.
+    delivered = False
 
     def active():
         return db.execute("SELECT 1 FROM cues WHERE kind='windows-question' AND turn=?",
                           (generation,)).fetchone() is not None
 
+    def finish(player, timeout):
+        nonlocal delivered
+        finish_windows_playback(player, name, timeout=timeout)
+        delivered = True
+
+    try:
+        audio = playback_command(name, gain)
+        if panel:
+            play_question_panel(panel, audio, active, finish)
+        elif active():
+            finish(launch(audio), 8)
+        return delivered
+    except OSError:
+        if not delivered and key is not None:
+            # Keep the duplicate record. Only the current generation can give
+            # this ID a retry, and newer input revokes it in either race order.
+            db.execute("""UPDATE cues SET kind='windows-question-retry', session=?, turn=?
+                          WHERE kind='windows-question' AND turn=?""", (session, key, generation))
+            db.commit()
+        raise
+
+
+def play_question_panel(command, audio, active, finish):
+    """Read timing signals from the Windows panel and fall back to voice alone."""
+    import queue
+    import threading
+
     def single():
         if active():
-            finish_windows_playback(launch(audio), QUESTION, timeout=5)
+            finish(launch(audio), 5)
 
     try:
         panel = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -238,7 +273,7 @@ def play_windows_question(db, generation, command, audio):
                 deadline = started + 6.3
             elif (event == b"cue 1" and started is not None and not repeated
                   and time.monotonic() - started >= 2.5 and player.poll() is not None):
-                finish_windows_playback(player, QUESTION, timeout=1)
+                finish(player, 1)
                 player = launch(audio)
                 repeated = True
     finally:
@@ -253,12 +288,12 @@ def play_windows_question(db, generation, command, audio):
                 player.communicate()
                 player = None
             else:
-                finish_windows_playback(player, QUESTION, timeout=1)
+                finish(player, 1)
                 player = None
     if started is None:
         single()
     elif player is not None:
-        finish_windows_playback(player, QUESTION, timeout=1)
+        finish(player, 1)
 
 
 def launch(command):
@@ -370,13 +405,17 @@ def dispatch(event, payload):
                 (session, event, key),
             ).fetchone()
             if prior and prior[0] > now - lifetime:
-                return
+                if not (WINDOWS and question and db.execute(
+                    "SELECT 1 FROM cues WHERE session=? AND kind='windows-question-retry' AND turn=?",
+                    (session, key),
+                ).fetchone()):
+                    return
             db.execute("INSERT OR REPLACE INTO cues VALUES (?, ?, ?, ?)",
                        (session, event, key, now))
 
         if WINDOWS and (birthday or question):
-            # A new prompt or question retires only the current question panel.
-            db.execute("DELETE FROM cues WHERE kind='windows-question'")
+            # BEGIN IMMEDIATE makes checking and consuming a retry atomic.
+            db.execute("DELETE FROM cues WHERE kind IN ('windows-question', 'windows-question-retry')")
 
         token = hashlib.sha256(turn.encode()).hexdigest() if turn else ""
         if completion:
@@ -412,24 +451,28 @@ def dispatch(event, payload):
             if not available:
                 raise FileNotFoundError("No installed sounds for " + event)
             name = next_clip(db, available)
+            if not (WINDOWS and question):
+                record_clip(db, available, name)
         # v1 draws only, v2 owns the birthday audio, v3 also animates questions.
         helper, protocol = replay_helper() if birthday or question else (None, None)
         synchronized = protocol == 3 or (birthday and protocol == 2)
         try:
             gain = playback_volume(name, completion=completion)
             file = str(SOUNDS / name)
-            if replay and name == QUESTION:
-                generation = os.urandom(16).hex()
-                audio = playback_command(name, gain)
-                db.execute("INSERT INTO cues VALUES ('', 'windows-question', ?, ?)", (generation, now))
-                db.commit()
-                play_windows_question(db, generation, replay, audio)
+            if WINDOWS and question:
+                played = play_windows_question(db, session, key, name, gain,
+                                               replay if name == QUESTION else None)
+                if played and name != QUESTION:
+                    # Legacy packs use the permission rotation. Do not consume
+                    # a voice on launch failure or when decoding failed.
+                    db.execute("BEGIN IMMEDIATE")
+                    record_clip(db, available, name)
                 return
             if not (synchronized and try_replay([*helper, file, gain])):
                 player = launch(playback_command(name, gain))
         except OSError:
             # Preserve the pending completion even if the birthday player fails.
-            # Other failures roll back the claim or the attention rotation.
+            # Windows questions handle their committed claims separately.
             if birthday:
                 db.execute("DELETE FROM cues WHERE session=? AND kind=? AND turn=?", (session, event, key))
                 db.commit()

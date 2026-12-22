@@ -1,4 +1,5 @@
 """Exercise Windows question replay without showing a window or using speakers."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import importlib.util
 import io
@@ -63,6 +64,131 @@ class WindowsQuestionPlaybackTest(unittest.TestCase):
         self.hook.dispatch("PreToolUse", dict(self.request, tool_use_id="next"))
         self.hook.launch.assert_called_once_with(["red-yaha.wav"])
 
+    def test_first_launch_failure_allows_same_question_to_retry(self):
+        h = self.hook
+        h.launch.side_effect = OSError("player unavailable")
+        with self.assertRaisesRegex(OSError, "player unavailable"):
+            h.dispatch("PreToolUse", self.request)
+        h.launch.side_effect = None
+        self.panel.stdout = io.BytesIO(b"cue 0\ncue 0\ncue 1\n")
+        for _ in range(2):
+            h.dispatch("PreToolUse", self.request)
+        self.assertEqual(h.subprocess.Popen.call_count, 2)
+        self.assertEqual(h.launch.call_count, 3)  # One failure, then two sounds.
+
+    def test_first_player_error_retries_with_and_without_panel(self):
+        h = self.hook
+        for mode in ("panel", "no pet", "panel unavailable", "basic"):
+            with self.subTest(mode=mode):
+                req = dict(self.request, tool_use_id=mode)
+                h.windows_question_command.return_value = None if mode == "basic" else ["panel"]
+                h.subprocess.Popen.side_effect = OSError("no window") if mode == "panel unavailable" else None
+                markers = b"cue 0\ncue 0\ncue 1\n" if mode == "panel" else b""
+                self.panel.stdout = io.BytesIO(markers)
+                h.time.monotonic = iter(range(50)).__next__
+                h.launch.reset_mock()
+                self.player.returncode = 1
+                with self.assertRaisesRegex(OSError, "status 1"):
+                    h.dispatch("PreToolUse", req)
+                self.player.returncode = 0
+                self.panel.stdout = io.BytesIO(markers)
+                h.dispatch("PreToolUse", req)
+                h.dispatch("PreToolUse", req)
+                self.assertEqual(h.launch.call_count, 3 if mode == "panel" else 2)
+
+    def test_second_sound_failure_keeps_the_first_sound_deduplicated(self):
+        h = self.hook
+        h.launch.side_effect = [self.player, OSError("second launch")]
+        with self.assertRaisesRegex(OSError, "second launch"):
+            h.dispatch("PreToolUse", self.request)
+        h.dispatch("PreToolUse", self.request)
+        self.assertEqual(h.launch.call_count, 2)
+        h.subprocess.Popen.assert_called_once()
+
+    def test_concurrent_redelivery_claims_only_one_retry(self):
+        h = self.hook
+        h.windows_question_command.return_value = None
+        h.launch.side_effect = OSError("first failed")
+        with self.assertRaises(OSError):
+            h.dispatch("PreToolUse", self.request)
+        h.launch.side_effect = None
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda req: h.dispatch("PreToolUse", req), [self.request] * 8))
+        self.assertEqual(h.launch.call_count, 2)
+
+    def test_new_prompt_revokes_previous_question_retry_in_either_order(self):
+        h = self.hook
+        h.windows_question_command.return_value = None
+        for late in (False, True):
+            with self.subTest(late=late):
+                req = dict(self.request, tool_use_id=str(late))
+                prompt = dict(session_id="test", turn_id="prompt-" + str(late))
+                def fail(command):
+                    h.launch.side_effect = None
+                    if late:
+                        h.dispatch(h.PROMPT_EVENT, prompt)
+                    raise OSError("first failed")
+                h.launch.reset_mock()
+                h.launch.side_effect = fail
+                with self.assertRaises(OSError):
+                    h.dispatch("PreToolUse", req)
+                if not late:
+                    h.dispatch(h.PROMPT_EVENT, prompt)
+                h.dispatch("PreToolUse", req)
+                self.assertEqual([c.args[0] for c in h.launch.call_args_list], [[h.QUESTION], [h.BIRTHDAY]])
+
+    def test_old_retry_cannot_cancel_an_active_new_question(self):
+        h = self.hook
+        h.windows_question_command.return_value = None
+        h.launch.side_effect = OSError("first failed")
+        with self.assertRaises(OSError):
+            h.dispatch("PreToolUse", self.request)
+        def redeliver_old_question(command):
+            h.launch.side_effect = None
+            h.dispatch("PreToolUse", self.request)
+            return self.player
+        h.launch.side_effect = redeliver_old_question
+        h.windows_question_command.return_value = ["panel"]
+        h.dispatch("PreToolUse", dict(self.request, tool_use_id="new"))
+        self.assertEqual(h.launch.call_count, 3)  # Failure A, then both cues of B.
+        h.subprocess.Popen.assert_called_once()
+
+    def test_failed_legacy_question_does_not_consume_an_attention_voice(self):
+        h = self.hook
+        h.SOUNDS = h.DATABASE.parent
+        for name in h.ATTENTION:
+            (h.SOUNDS / name).touch()
+        failed = Mock(args=["ffplay.exe"], returncode=1)
+        failed.communicate.return_value = (None, b"")
+        h.launch.side_effect = [OSError("not found"), failed, self.player]
+        with patch.object(h.random, "choice", side_effect=lambda choices: choices[0]):
+            for _ in range(2):
+                with self.assertRaises(OSError):
+                    h.dispatch("PreToolUse", self.request)
+                with closing(sqlite3.connect(h.DATABASE)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM rotation").fetchall(), [])
+                    self.assertEqual(db.execute("SELECT * FROM voice_round").fetchall(), [])
+            h.dispatch("PreToolUse", self.request)
+            h.dispatch("PreToolUse", self.request)
+        self.assertEqual([c.args[0] for c in h.launch.call_args_list], [["huh.mp3"]] * 3)
+        with closing(sqlite3.connect(h.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT * FROM rotation").fetchall(), [("huh.mp3", 1)])
+            self.assertEqual(db.execute("SELECT * FROM voice_round").fetchall(), [("huh",)])
+
+    def test_late_failure_cannot_rearm_a_superseded_question(self):
+        h = self.hook
+        def new_question_then_failure(command):
+            h.launch.side_effect = None
+            h.windows_question_command.return_value = None
+            h.dispatch("PreToolUse", dict(self.request, tool_use_id="new"))
+            raise OSError("late failure")
+        h.launch.side_effect = new_question_then_failure
+        with self.assertRaisesRegex(OSError, "late failure"):
+            h.dispatch("PreToolUse", self.request)
+        h.dispatch("PreToolUse", self.request)
+        h.dispatch("PreToolUse", dict(self.request, tool_use_id="new"))
+        self.assertEqual(h.launch.call_count, 2)
+
     def test_stalled_window_discovery_leaves_time_for_audio(self):
         self.hook.time.monotonic = iter([0.0, 2.6]).__next__
         self.panel.poll.return_value = None
@@ -73,6 +199,7 @@ class WindowsQuestionPlaybackTest(unittest.TestCase):
     def test_pet_moved_after_first_cue_never_restarts(self):
         self.panel.stdout = io.BytesIO(b"cue 0\ncancel\ncue 1\n")
         self.player.poll.return_value = None
+        self.hook.dispatch("PreToolUse", self.request)
         self.hook.dispatch("PreToolUse", self.request)
         self.hook.launch.assert_called_once_with(["red-yaha.wav"])
         self.player.kill.assert_called_once()

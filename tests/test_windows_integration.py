@@ -71,10 +71,26 @@ class WindowsIntegrationTest(unittest.TestCase):
             command = hooks["PreToolUse"][-1]["hooks"][0]["command"]
             payload = {"session_id": "s", "turn_id": "t", "tool_name": "message_user.request_user_input_async",
                        "tool_use_id": "q"}
-            result = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
-                                    cwd=tmp, env=env, input=json.dumps(payload).encode(), check=True,
-                                    capture_output=True, timeout=45)
-            self.assertEqual(result.stderr.strip(), b"")
+            def question():
+                result = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+                                        cwd=tmp, env=env, input=json.dumps(payload).encode(), check=True,
+                                        capture_output=True, timeout=45)
+                return result.stderr.strip()
+
+            # Fail after process creation, then repair the installed test copy.
+            # The same ID must reach ffplay once after recovery and only once.
+            clip = script.parent / "sounds/red-yaha.wav"
+            original = clip.read_bytes()
+            clip.write_bytes(b"invalid WAV")
+            self.assertIn(b"Usagi sound: ffplay", question())
+            with closing(sqlite3.connect(script.parent / "state/cues.sqlite3")) as db:
+                self.assertCountEqual(db.execute("SELECT kind FROM cues WHERE session='s'").fetchall(),
+                                      [("PreToolUse",), ("windows-question-retry",)])
+            clip.write_bytes(original)
+            self.assertEqual(question(), b"")
+            clip.write_bytes(b"invalid WAV")
+            self.assertEqual(question(), b"")
+            clip.write_bytes(original)
             with closing(sqlite3.connect(script.parent / "state/cues.sqlite3")) as db:
                 self.assertEqual(db.execute("SELECT kind FROM cues WHERE session='s'").fetchall(), [("PreToolUse",)])
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM rotation").fetchone()[0], 0)
