@@ -24,10 +24,11 @@ ATTENTION = tuple(clip for clips in VOICES.values() for clip in clips)
 CUE_GAIN = {"ura.mp3": 0.45, "wula-high.mp3": 0.78}
 BIRTHDAY = "birthday-spell-v2.wav"
 COMPLETION = "puriyaha.mp3"
+QUESTION = "red-yaha.wav"
 REQUIRED_CLIPS = ("bryy.mp3", "fight.mp3", "haiyaha.mp3", "huh.mp3", "puriyaha.mp3",
                   "sniff.mp3", "unayaha.mp3", "ura.mp3", "wula-high.mp3", "wulala.mp3",
                   "wuyayiha.mp3", "yaha-long.mp3")
-ALL_CLIPS = (*REQUIRED_CLIPS, BIRTHDAY)
+ALL_CLIPS = (*REQUIRED_CLIPS, BIRTHDAY, QUESTION)
 PROMPT_EVENT = "UserPromptSubmit"
 EVENTS = ("PermissionRequest", "PreToolUse", PROMPT_EVENT, "Stop")
 QUESTION_TOOLS = {"request_user_input", "request_user_input_async"}
@@ -74,7 +75,7 @@ def next_clip(db, available):
     return name
 
 
-def birthday_helper():
+def replay_helper():
     """Return the verified replay command and its installed protocol version."""
     if WINDOWS:
         return None, None
@@ -197,13 +198,16 @@ def completed_normally(payload):
 
 def dispatch(event, payload):
     """Keep submission, completion and attention alerts independent."""
-    tool = identifier(payload, "tool_name").removeprefix("functions.")
+    tool = identifier(payload, "tool_name")
+    if tool.startswith(("functions.", "message_user.")):
+        tool = tool.split(".", 1)[1]
+    question = event == "PreToolUse" and tool in QUESTION_TOOLS
     birthday = event == PROMPT_EVENT
     completion = event == "Stop"
     if birthday or completion:
         if is_subagent(payload):
             return
-    elif event != "PermissionRequest" and not (event == "PreToolUse" and tool in QUESTION_TOOLS):
+    elif event != "PermissionRequest" and not question:
         return
 
     session = identifier(payload, "session_id", "thread-id", "thread_id", "conversation_id")
@@ -278,7 +282,8 @@ def dispatch(event, payload):
             if not (SOUNDS / BIRTHDAY).is_file():
                 return
             name = BIRTHDAY
-            helper, protocol = birthday_helper()
+        elif question and (SOUNDS / QUESTION).is_file():
+            name = QUESTION
         else:
             available = {voice: [n for n in clips if (SOUNDS / n).is_file()]
                          for voice, clips in VOICES.items()}
@@ -286,10 +291,13 @@ def dispatch(event, payload):
             if not available:
                 raise FileNotFoundError("No installed sounds for " + event)
             name = next_clip(db, available)
+        # v1 draws only, v2 owns the birthday audio, v3 also animates questions.
+        helper, protocol = replay_helper() if birthday or question else (None, None)
+        synchronized = protocol == 3 or (birthday and protocol == 2)
         try:
             gain = playback_volume(name, completion=completion)
             file = str(SOUNDS / name)
-            if not (birthday and protocol == 2 and try_replay([*helper, file, gain])):
+            if not (synchronized and try_replay([*helper, file, gain])):
                 player = launch(playback_command(name, gain))
         except OSError:
             # Preserve the pending completion even if the birthday player fails.

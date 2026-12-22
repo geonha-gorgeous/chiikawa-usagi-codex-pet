@@ -24,6 +24,7 @@ PET = Path("pets/usagi")
 MANIFEST = PACK / "install.json"
 HOOKS = Path("hooks.json")
 BIRTHDAY = PACK / "sounds" / "birthday-spell-v2.wav"
+QUESTION = PACK / "sounds" / "red-yaha.wav"
 REPLAY = PACK / "usagi-replay"
 
 
@@ -193,10 +194,11 @@ def assets(folder, audio):
             paths[PACK / "sounds" / name] = source
         if missing:
             raise ValueError("Missing audio files in " + str(folder) + ": " + ", ".join(missing))
-        birthday = folder / runtime["BIRTHDAY"]
-        if birthday.is_file():
-            check_clip(birthday, decoder)
-            paths[BIRTHDAY] = birthday
+        for cue in (BIRTHDAY, QUESTION):
+            source = folder / cue.name
+            if source.is_file():
+                check_clip(source, decoder)
+                paths[cue] = source
     # UserPromptSubmit pairs a user turn with Stop even without the optional WAV.
     return paths, list(runtime["EVENTS"])
 
@@ -261,7 +263,7 @@ def edit_hooks(hooks, previous, requested, created_events):
 
 def owned_asset(name):
     p = Path(name)
-    return (p in {PET / "pet.json", PET / "spritesheet.webp", PACK / "usagi.py", BIRTHDAY, REPLAY} or
+    return (p in {PET / "pet.json", PET / "spritesheet.webp", PACK / "usagi.py", BIRTHDAY, QUESTION, REPLAY} or
             (p.parent == PACK / "sounds" and p.suffix == ".mp3"))
 
 
@@ -352,8 +354,8 @@ def run(home, uninstall, folder, replay=False, *, pet_only=False):
                 raise
             record["windows_player"] = "wpf"
     if str(REPLAY) in files:
-        # Only an explicit rebuild upgrades an atlas-only helper to synchronized playback.
-        record["replay_protocol"] = 2 if replay else old.get("replay_protocol", 1)
+        # Only a rebuilt helper knows how to draw the question animation.
+        record["replay_protocol"] = 3 if replay else old.get("replay_protocol", 1)
     if had_audio or audio:
         config, hooks, raw = read_hooks(home)
         original_config = encoded(config)
@@ -388,7 +390,7 @@ def run(home, uninstall, folder, replay=False, *, pet_only=False):
                 pass  # Keep directories that contain other files.
         print("Removed Usagi's registered hooks and installer-owned files.")
     elif audio:
-        source = "13 bundled clips" if record["bundled"] else "custom audio"
+        source = "14 bundled clips" if record["bundled"] else "custom audio"
         report(f"Installed Usagi with {source} in {home}. Open /hooks in Codex CLI to review the sound hooks.")
     else:
         add = "py -3 install.py" if WINDOWS else "python3 install.py"
@@ -400,10 +402,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pet-only", action="store_true", help="install just the pet on a fresh setup")
     mode.add_argument("--sounds", type=Path, metavar="DIR",
-                      help="import 12 MP3 files and optional birthday-spell-v2.wav")
+                      help="import 12 MP3 files with optional birthday-spell-v2.wav and red-yaha.wav")
     mode.add_argument("--uninstall", action="store_true", help="remove this installation")
     parser.add_argument("--replay", action="store_true",
-                        help="build the optional three-loop birthday replay helper (macOS 14+, swiftc)")
+                        help="build the optional birthday and question replay helper (macOS 14+, swiftc)")
     args = parser.parse_args()
     if args.replay and args.uninstall:
         parser.error("--replay cannot be used with --uninstall")

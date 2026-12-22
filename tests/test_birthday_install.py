@@ -85,6 +85,17 @@ class BirthdayInstallTest(unittest.TestCase):
         self.assertEqual(self.prompts(), [self.external])
         self.assertFalse(self.installed.exists())
 
+    def test_custom_question_wav_is_optional_and_protected(self):
+        source = self.source / "red-yaha.wav"
+        source.write_bytes(b"custom question")
+        installer.run(self.home, False, self.source)
+        installed = self.installed.with_name(source.name)
+        installer.run(self.home, False, None)
+        self.assertEqual(installed.read_bytes(), source.read_bytes())
+        installed.write_bytes(b"edited")
+        installer.run(self.home, True, None)
+        self.assertEqual(installed.read_bytes(), b"edited")
+
     def test_uninstall_keeps_modified_birthday_file(self):
         self.wav.write_bytes(b"birthday")
         installer.run(self.home, False, self.source)
@@ -154,7 +165,7 @@ class BirthdayInstallTest(unittest.TestCase):
         installer.run(self.home, False, self.source)
         build.assert_called_once()
         record = json.loads((self.home / installer.MANIFEST).read_text())
-        self.assertEqual(record["replay_protocol"], 2)
+        self.assertEqual(record["replay_protocol"], 3)
         self.assertEqual(record["files"][str(installer.REPLAY)], installer.digest(helper.read_bytes()))
         self.assertEqual(len(self.prompts()), 2)
         helper.chmod(0o600)
@@ -177,10 +188,14 @@ class BirthdayInstallTest(unittest.TestCase):
         build.return_value = b"new helper"
         installer.run(self.home, False, None)
         self.assertEqual(json.loads(manifest.read_text())["replay_protocol"], 1)
+        record["replay_protocol"] = 2  # Synchronized birthday, no question support.
+        manifest.write_text(json.dumps(record))
+        installer.run(self.home, False, None)
+        self.assertEqual(json.loads(manifest.read_text())["replay_protocol"], 2)
         self.assertEqual(helper.read_bytes(), b"helper")
         build.assert_called_once()
         installer.run(self.home, False, None, replay=True)
-        self.assertEqual(json.loads(manifest.read_text())["replay_protocol"], 2)
+        self.assertEqual(json.loads(manifest.read_text())["replay_protocol"], 3)
         self.assertEqual(helper.read_bytes(), b"new helper")
         helper.unlink()
         installer.run(self.home, False, None)

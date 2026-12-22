@@ -10,7 +10,7 @@
 
 ## 음성
 
-저장소의 [보정 음원 13개](sounds/) 중 MP3 12개는 아래 Myinstants 게시물에서 받았습니다. 생일요정 WAV의 출처는 표 아래에 있습니다. 원본 파일명과 링크 제목은 각 게시물의 표기를 따랐습니다. 각 녹음의 방송 회차와 더빙 판본은 확인하지 못했습니다.
+저장소의 [보정 음원 14개](sounds/) 중 MP3 12개는 아래 Myinstants 게시물에서 받았습니다. 생일요정과 빨간 우사기의 WAV 출처는 표 아래에 있습니다. 원본 파일명과 링크 제목은 각 게시물의 표기를 따랐습니다. 각 녹음의 방송 회차와 더빙 판본은 확인하지 못했습니다.
 
 | 알림 파일명 | 게시물의 원본 파일명 | 출처 |
 | --- | --- | --- |
@@ -30,5 +30,7 @@
 클립마다 발성을 골라 배경음을 줄였습니다. ‘브르르’는 앞뒤 잡음을 잘라 기합 원음을 살렸고, ‘킁킁’은 숨소리가 들리는 구간을 남겼습니다. 음성 분리에는 Demucs와 MVSEP의 영화 음향 분리 모델을 사용했습니다. [Demucs](https://github.com/facebookresearch/demucs) · [MVSEP CDX23](https://github.com/ZFTurbo/MVSEP-CDX23-Cinematic-Sound-Demixing)
 
 생일요정 주문은 기본 시작음입니다. [Usagi birthday spell](https://www.myinstants.com/en/instant/usagi-birthday-spell-28735/)의 `usagi-birthday-spell.mp3`를 [보정 도구](tools/prepare_birthday.py)로 처리하면 `birthday-spell-v2.wav`가 만들어집니다. 이 도구는 해당 녹음의 음높이와 발음 시점에 맞춰 배경 노래와 잔향을 줄입니다. [보정 방법](README.md#생일요정-음성-추가)
+
+질문음 `red-yaha.wav`는 @ChiikawaSoundboard가 올린 [Red Usagi](https://www.online-soundboard.com/sound/red-usagi/102182)에서 낮은 ‘야하’가 들리는 0.198초부터 0.911초까지를 잘라 만들었습니다. 원래 음높이를 유지하고 양끝을 부드럽게 다듬은 뒤 음량을 조정했습니다. [37화 〈ふしぎな杖②〉 장면 설명](https://anigala-rew.jp/chiikawa-review20221210/2/)
 
 Myinstants의 이용약관은 사이트 이용 범위를 개인적·비상업적 용도로 명시합니다. 이 프로젝트는 해당 음원을 다시 배포할 허락을 별도로 확인하지 못했습니다. [Myinstants 이용약관](https://www.myinstants.com/en/terms_of_use.html)

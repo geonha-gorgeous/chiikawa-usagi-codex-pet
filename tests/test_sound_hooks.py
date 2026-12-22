@@ -2,6 +2,7 @@ import importlib.util
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -25,7 +26,7 @@ class SoundHooksTest(unittest.TestCase):
         root.mkdir(parents=True)
         for name in usagi.REQUIRED_CLIPS:
             (root / name).touch()
-        # These assertions cover afplay and both macOS replay protocols.
+        # Exercise afplay and macOS replay protocols even on Windows CI.
         settings = patch.multiple(usagi, WINDOWS=False, PACK=pack, SOUNDS=root,
                                   DATABASE=pack / "state" / "cues.sqlite3")
         settings.start()
@@ -394,9 +395,72 @@ class SoundHooksTest(unittest.TestCase):
         self.assertEqual(calls[0].args[0][0], str(helper))
         self.assertEqual([c.args[0] for c in calls[1:]], [audio] * 3)
 
+    def test_question_replay_owns_one_cue_per_request_and_preserves_other_events(self):
+        helper, atlas = self.replay_files(protocol=3)
+        turn = {"session_id": "s", "turn_id": "t"}
+        usagi.dispatch("UserPromptSubmit", turn)
+        for prefix in ("", "functions.", "message_user."):
+            for tool in ("request_user_input", "request_user_input_async"):
+                question = dict(turn, tool_name=prefix + tool, tool_use_id=prefix + tool)
+                usagi.dispatch("PreToolUse", question)
+                usagi.dispatch("PreToolUse", question.copy())
+                usagi.dispatch("PostToolUse", question)
+        usagi.dispatch("PreToolUse", dict(turn, tool_name="other.request_user_input"))
+        usagi.dispatch("PermissionRequest", dict(turn, tool_name="request_user_input"))
+        usagi.dispatch("Stop", turn)
+        commands = [call.args[0] for call in self.play.call_args_list]
+        self.assertEqual(len(commands), 9)
+        self.assertEqual(commands[0], [str(helper), str(atlas), str(usagi.SOUNDS / usagi.BIRTHDAY), "0.45"])
+        self.assertEqual({Path(cmd[2]).name for cmd in commands[1:7]}, set(usagi.ATTENTION))
+        for cmd in commands[1:7]:
+            name = Path(cmd[2]).name
+            self.assertEqual(cmd, [str(helper), str(atlas), str(usagi.SOUNDS / name), usagi.playback_volume(name)])
+        self.assertEqual(commands[-2][0], usagi.PLAYER)
+        self.assertIn(Path(commands[-2][-1]).name, usagi.ATTENTION)
+        self.assertEqual(commands[-1], [usagi.PLAYER, "-v", "0.324", str(usagi.SOUNDS / usagi.COMPLETION)])
+
+    def test_custom_question_voice_is_exclusive_and_does_not_advance_rotation(self):
+        helper, atlas = self.replay_files(protocol=3)
+        custom = usagi.SOUNDS / usagi.QUESTION
+        custom.touch()
+        for tool in ("request_user_input", "message_user.request_user_input_async"):
+            payload = {"session_id": "q", "tool_use_id": tool, "tool_name": tool}
+            for _ in range(2):
+                usagi.dispatch("PreToolUse", payload)
+        expected = [str(helper), str(atlas), str(custom), "0.45"]
+        self.assertEqual([c.args[0] for c in self.play.call_args_list], [expected, expected])
+        with closing(sqlite3.connect(usagi.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM rotation").fetchone()[0], 0)
+        usagi.dispatch("PermissionRequest", {"session_id": "q"})
+        self.assertIn(Path(self.play.call_args.args[0][-1]).name, usagi.ATTENTION)
+        custom.unlink()
+        usagi.dispatch("PreToolUse", {"tool_name": "request_user_input"})
+        self.assertIn(Path(self.play.call_args.args[0][2]).name, usagi.ATTENTION)
+
+    def test_questions_skip_older_animations_and_fall_back_to_audio_once(self):
+        helper, _ = self.replay_files(protocol=3)
+        question = {"session_id": "s", "tool_name": "request_user_input_async", "tool_use_id": "q"}
+        self.play.side_effect = [OSError("launch failed"), None, None, None, None]
+        usagi.dispatch("PreToolUse", question)
+        usagi.dispatch("PreToolUse", question)
+        manifest = usagi.PACK / "install.json"
+        record = json.loads(manifest.read_text())
+        for protocol in (1, 2):
+            record["replay_protocol"] = protocol
+            manifest.write_text(json.dumps(record))
+            usagi.dispatch("PreToolUse", dict(question, tool_use_id=str(protocol)))
+        record["replay_protocol"] = 3
+        manifest.write_text(json.dumps(record))
+        helper.write_bytes(b"modified")
+        usagi.dispatch("PreToolUse", dict(question, tool_use_id="modified"))
+        commands = [call.args[0] for call in self.play.call_args_list]
+        self.assertEqual([cmd[0] for cmd in commands], [str(helper)] + [usagi.PLAYER] * 4)
+        self.assertEqual(commands[1], [usagi.PLAYER, "-v", commands[0][3], commands[0][2]])
+        self.assertTrue(all(Path(cmd[-1]).name in usagi.ATTENTION for cmd in commands[1:]))
+
     def test_preview_with_synchronized_replay_is_audio_only(self):
-        self.replay_files(protocol=2)
-        for name in (usagi.BIRTHDAY, "puriyaha.mp3"):
+        self.replay_files(protocol=3)
+        for name in (usagi.BIRTHDAY, "puriyaha.mp3", "huh.mp3"):
             with patch.object(usagi.sys, "argv", ["usagi.py", "--preview", name]), \
                     patch.object(usagi.subprocess, "run") as preview:
                 preview.return_value.returncode = 0

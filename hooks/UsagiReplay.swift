@@ -1,5 +1,6 @@
 // A short, click-through replay at the existing Usagi mascot's screen position.
 // Build on macOS with swiftc -O UsagiReplay.swift -o usagi-replay.
+import Accelerate
 import AppKit
 import AVFAudio
 import ApplicationServices
@@ -19,12 +20,15 @@ func report(_ text: String) {
 // Only the panel owner plays sound. Pending submissions store a clip ID
 // and gain in the process-local queue, never file paths or message text.
 struct QueuedCue {
-    static let names = ["birthday-spell-v2.wav", "puriyaha.mp3"]
+    // Only questions send these attention clips to the helper. Permission
+    // requests use the standalone audio player and never enter this queue.
+    static let questions = ["huh.mp3", "wuyayiha.mp3", "wula-high.mp3", "ura.mp3", "red-yaha.wav"]
+    static let names = ["birthday-spell-v2.wav", "puriyaha.mp3"] + questions
     var clip: UInt32 = 0
     var gain: Float = 0
 }
 
-final class BirthdayVoice {
+final class ReplayVoice {
     private var file: URL
     private var volume: String
     private var player: AVAudioPlayer?
@@ -38,6 +42,10 @@ final class BirthdayVoice {
         file = URL(fileURLWithPath: args[2])
         volume = args[3]
     }
+
+    var isQuestion: Bool { QueuedCue.questions.contains(file.lastPathComponent) }
+    var row: Int { isQuestion ? 6 : 7 }
+    var loops: Int { isQuestion ? 6 : 3 }
 
     var queuedCue: QueuedCue {
         guard let index = QueuedCue.names.firstIndex(of: file.lastPathComponent) else { return QueuedCue() }
@@ -54,16 +62,15 @@ final class BirthdayVoice {
         volume = String(cue.gain)
         player = nil
         fallback = nil
-        milliseconds = 2460
         prepare()
     }
 
     func prepare() {
+        // The short question voice does not determine the pose duration.
+        milliseconds = isQuestion ? 6000 : (file.lastPathComponent == "puriyaha.mp3" ? 1640 : 2460)
         guard let audio = try? AVAudioPlayer(contentsOf: file) else { return }
         audio.volume = Float(volume) ?? 0.45
-        // At 1.64 s the shortest of the 18 frames still has 80 ms on screen.
-        let minimum = file.lastPathComponent == "puriyaha.mp3" ? 1640 : 2460
-        milliseconds = max(minimum, Int((audio.duration * 1000).rounded()))
+        milliseconds = max(milliseconds, Int((audio.duration * 1000).rounded()))
         if audio.prepareToPlay() { player = audio }
         report("voice length \(milliseconds)")
     }
@@ -95,7 +102,17 @@ final class BirthdayVoice {
         report("voice started \(starts)")
     }
 
+    // The queue is checked first. Repeat only the short red Usagi clip,
+    // never the attention rotation, an interrupted prompt or the fairy.
+    func repeatIfDue(afterLoops loopsPlayed: Int) {
+        guard file.lastPathComponent == "red-yaha.wav", loopsPlayed == loops / 2,
+              !running, !failed else { return }
+        start()
+    }
+
     var positionMs: Int? {
+        // A second utterance resets the player clock, not the 6 s animation.
+        if isQuestion { return nil }
         guard let player, player.isPlaying else { return nil }
         return Int((player.currentTime * 1000).rounded())
     }
@@ -109,7 +126,7 @@ final class BirthdayVoice {
     }
 }
 
-let voice = BirthdayVoice(CommandLine.arguments)
+let voice = ReplayVoice(CommandLine.arguments)
 
 func quitBeforePlayback(_ status: Int32) -> Never {
     // Keep the normal voice-only path if the pet is hidden or unavailable.
@@ -233,7 +250,7 @@ final class ReplayQueue {
         }
     }
 
-    func takeNext(orStop stop: Bool = false) -> Bool {
+    func takeNext(orStop stop: Bool = false, keepIfEmpty: Bool = false) -> Bool {
         guard owner, flock(mutex, LOCK_EX) == 0 else { return false }
         var cue = QueuedCue()
         if !stop, pread(entries, &cue, recordSize, readOffset) == recordSize {
@@ -242,6 +259,10 @@ final class ReplayQueue {
             flock(mutex, LOCK_UN)
             voice?.select(cue)
             return true
+        }
+        if keepIfEmpty && !stop {
+            flock(mutex, LOCK_UN)
+            return false
         }
         owner = false
         unlink(file)
@@ -260,7 +281,9 @@ struct SpriteMatcher {
     private let references: [[Point]]
 
     private let dense: Bool
-    init(_ images: [CGImage], dense: Bool = false) {
+    private let waiting: Bool
+    init(_ images: [CGImage], dense: Bool = false, waiting: Bool = false) {
+        self.waiting = waiting
         self.dense = dense
         references = images.map { image -> [Point] in
             guard let canvas = CGContext(data: nil, width: 96, height: 104,
@@ -271,8 +294,8 @@ struct SpriteMatcher {
             canvas.interpolationQuality = .high
             canvas.draw(image, in: CGRect(x: 0, y: 0, width: 96, height: 104))
             var points = [Point]()
-            for y in stride(from: 0, to: 104, by: dense ? 1 : 2) {
-                for x in stride(from: 0, to: 96, by: dense ? 1 : 2) {
+            for y in stride(from: 0, to: 104, by: dense || waiting ? 1 : 2) {
+                for x in stride(from: 0, to: 96, by: dense || waiting ? 1 : 2) {
                     let i = 4 * (y * 96 + x)
                     if bytes[i+3] > 250 {
                         points.append(Point(x: x, y: y, b: Int(bytes[i]), g: Int(bytes[i+1]), r: Int(bytes[i+2])))
@@ -291,6 +314,25 @@ struct SpriteMatcher {
         let w = CVPixelBufferGetWidth(pixel), h = CVPixelBufferGetHeight(pixel)
         let stride = CVPixelBufferGetBytesPerRow(pixel)
         if dense && (w != 192 || h != 208) { return nil }
+        // Waiting poses differ by only a few pixels. Compare at the same
+        // resolution as the reference instead of rounding each sample down.
+        if waiting {
+            var input = vImage_Buffer(data: UnsafeMutableRawPointer(bytes), height: vImagePixelCount(h),
+                                      width: vImagePixelCount(w), rowBytes: stride)
+            var scaled = [UInt8](repeating: 0, count: 96 * 104 * 4)
+            let ok = scaled.withUnsafeMutableBytes { dst in
+                var output = vImage_Buffer(data: dst.baseAddress, height: 104, width: 96, rowBytes: 96 * 4)
+                return vImageScale_ARGB8888(&input, &output, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+            guard ok == kvImageNoError else { return nil }
+            return scaled.withUnsafeBufferPointer {
+                compare($0.baseAddress!, 96, 104, 96 * 4, acceptAnyIdle)
+            }
+        }
+        return compare(UnsafePointer(bytes), w, h, stride, acceptAnyIdle)
+    }
+
+    private func compare(_ bytes: UnsafePointer<UInt8>, _ w: Int, _ h: Int, _ stride: Int, _ acceptAnyIdle: Bool) -> Int? {
         var best = 256.0, next = 256.0, column = 0
         for (n, ref) in references.enumerated() where !ref.isEmpty {
             var error = 0
@@ -314,6 +356,7 @@ struct SpriteMatcher {
         }
         // The arm and ear positions of neighboring idle frames differ only slightly.
         if acceptAnyIdle { return best < 17 ? column : nil }
+        if waiting { return best < 17 && next - best > 0.25 ? column : nil }
         if dense { return best < 17 && next - best > 0.1 ? column : nil }
         return best < 25 && next - best > 3.5 ? column : nil
     }
@@ -387,7 +430,7 @@ func stillImages(_ file: String) -> [CGImage] {
     return result
 }
 
-// This process has no audio and never joins the birthday cue queue. It reads
+// This process has no audio and never joins the replay queue. It reads
 // only the app's Usagi image. No user input or application activation is sent.
 @available(macOS 14.0, *)
 @MainActor final class IdleRecovery: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -646,6 +689,19 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
     private var startedAt = DispatchTime.now()
     private var audioTailChecks = 0
 
+    private var activeRow: Int?
+    private func loadPose() -> Bool {
+        let row = voice?.row ?? 7
+        if row == activeRow { return true }
+        let frames = spriteRow(CommandLine.arguments[1], row: row)
+        guard frames.count == 6 else { return false }
+        images = frames
+        matcher = SpriteMatcher(frames, waiting: row == 6)
+        activeRow = row
+        report("sprite row \(row)")
+        return true
+    }
+
     private func startCue() {
         voice?.start()
         startedAt = .now()
@@ -654,7 +710,7 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
         alarm(UInt32((voice?.milliseconds ?? 2460) / 1000 + 5))
     }
     private static let frameLengths = [120, 120, 120, 120, 120, 220]
-    private static let repeatCount = 3
+    private var repeatCount: Int { voice?.loops ?? 3 }
 
     private var observer: SCStream?
     private var matcher: SpriteMatcher?
@@ -758,8 +814,8 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
         let durations = Self.frameLengths
         let cycle = durations.reduce(0, +)
         let end = (index / durations.count) * cycle + durations.prefix(index % durations.count + 1).reduce(0, +)
-        let total = cycle * Self.repeatCount
-        // Scale the entire timeline, preserving the three swings and the
+        let total = cycle * repeatCount
+        // Scale the entire timeline, preserving the loop count and the
         // relative hold of each pose. Use one absolute deadline per frame.
         let ms = Int((Double(end) * Double(voice?.milliseconds ?? total) / Double(total)).rounded())
         // A slow accessibility lookup or a delayed display update must not
@@ -789,7 +845,8 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
             scheduleNext()
             return
         }
-        if index + 1 == images.count * Self.repeatCount {
+        let atEnd = index + 1 == images.count * repeatCount
+        if atEnd {
             // The output device may need a short startup time. Do not
             // switch back to idle or begin another cue while the voice ends.
             if voice?.running == true && audioTailChecks < 50 {
@@ -804,12 +861,20 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
         confirmed = false
         retriedFrame = false
         index += 1
-        if index == images.count * Self.repeatCount {
-            guard queue.takeNext() else { handBack(); return }
+        // During the silent part of a question, yield at a loop boundary
+        // so the next prompt doesn't wait for the full six seconds.
+        let mayYield = !atEnd && voice?.isQuestion == true && index % images.count == 0 && voice?.running == false
+        let next = (atEnd || mayYield) && queue.takeNext(keepIfEmpty: mayYield)
+        if atEnd && !next { handBack(); return }
+        if next {
+            // The queue can switch between fairy and waiting in either direction.
+            guard loadPose() else { voice?.voiceOnly(); finish(7); return }
             report("next message")
             index = 0
             retries = 0
             startCue()
+        } else if mayYield && petStillPresent() {
+            voice?.repeatIfDue(afterLoops: index / images.count)
         }
         showFrame()
         report("frame \(index + 1)")
@@ -841,10 +906,8 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
         // A new clear panel may not yet be listed as on-screen by WindowServer.
         // Ask for all window IDs and wait briefly for this panel to appear.
         async let pending = shareableWindows()
-        images = spriteRow(CommandLine.arguments[1], row: 7)
-        guard images.count == 6 else { report("atlas invalid"); finish(7); return }
+        guard loadPose() else { report("atlas invalid"); finish(7); return }
         voice?.prepare()
-        matcher = SpriteMatcher(images)
         idleMatcher = SpriteMatcher(spriteRow(CommandLine.arguments[1], row: 0))
         report("images loaded")
         let content = try await pending
@@ -978,7 +1041,7 @@ if #available(macOS 14.0, *) {
     alarm(7)
     let queue = ReplayQueue()
     let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-                                                         reason: "Play three birthday fairy loops")
+                                                         reason: "Play the Usagi cue")
     report("permissions OK")
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
