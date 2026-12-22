@@ -26,6 +26,10 @@ HOOKS = Path("hooks.json")
 BIRTHDAY = PACK / "sounds" / "birthday-spell-v2.wav"
 QUESTION = PACK / "sounds" / "red-yaha.wav"
 REPLAY = PACK / "usagi-replay"
+WINDOWS_REPLAY = {
+    PACK / "UsagiQuestion.cs": Path("hooks/UsagiQuestion.cs"),
+    PACK / "waiting.png": Path("pet/usagi/waiting.png"),
+}
 
 
 def encoded(value):
@@ -264,6 +268,7 @@ def edit_hooks(hooks, previous, requested, created_events):
 def owned_asset(name):
     p = Path(name)
     return (p in {PET / "pet.json", PET / "spritesheet.webp", PACK / "usagi.py", BIRTHDAY, QUESTION, REPLAY} or
+            p in WINDOWS_REPLAY or
             (p.parent == PACK / "sounds" and p.suffix == ".mp3"))
 
 
@@ -278,8 +283,6 @@ def report(message):
 def run(home, uninstall, folder, replay=False, *, pet_only=False):
     if uninstall and replay:
         raise ValueError("--replay cannot be used with --uninstall.")
-    if WINDOWS and replay:
-        raise ValueError("--replay requires macOS 14 or later. Omit it for Windows sound hooks.")
     manifest_data = read(target(home, MANIFEST))
     old = json.loads(manifest_data) if manifest_data is not None else {}
     if manifest_data is not None and (not isinstance(old, dict) or old.get("version") != 1):
@@ -296,7 +299,11 @@ def run(home, uninstall, folder, replay=False, *, pet_only=False):
     audio = not uninstall and (folder is not None or had_audio)
     keep_birthday = audio and old.get("birthday", False) and target(home, BIRTHDAY).is_file()
     desired, events = ({}, []) if uninstall else assets(folder, audio)
-    if replay:
+    # Preserve Windows opt-in on upgrades. Only macOS builds a native helper.
+    windows_replay = WINDOWS and audio and (replay or old.get("windows_question_replay") is True)
+    if windows_replay:
+        desired.update({dest: ROOT / src for dest, src in WINDOWS_REPLAY.items()})
+    elif replay:
         if BIRTHDAY not in desired and not keep_birthday:
             raise ValueError(f"--replay requires --sounds DIR with {BIRTHDAY.name} or an installed birthday cue.")
         desired[REPLAY] = build_replay()
@@ -332,7 +339,7 @@ def run(home, uninstall, folder, replay=False, *, pet_only=False):
         data = source if isinstance(source, bytes) else source.read_bytes()
         current = read(target(home, rel))
         if current is not None and str(rel) not in previous_files:
-            if rel == REPLAY:
+            if rel == REPLAY or rel in WINDOWS_REPLAY:
                 raise ValueError(f"Existing helper. Move it aside before installing: {home / rel}")
             if data != current:
                 raise ValueError(f"Existing file differs. Move it aside before installing: {home / rel}")
@@ -342,6 +349,8 @@ def run(home, uninstall, folder, replay=False, *, pet_only=False):
 
     record = {"version": 1, "files": files, "audio": audio, "bundled": folder == BUNDLE,
               "birthday": BIRTHDAY in desired or keep_birthday}
+    if windows_replay:
+        record["windows_question_replay"] = True
     if audio and WINDOWS:
         # Codex and the terminal used for installation may have different PATHs.
         try:
@@ -405,7 +414,8 @@ def main():
                       help="import 12 MP3 files with optional birthday-spell-v2.wav and red-yaha.wav")
     mode.add_argument("--uninstall", action="store_true", help="remove this installation")
     parser.add_argument("--replay", action="store_true",
-                        help="build the optional birthday and question replay helper (macOS 14+, swiftc)")
+                        help="enable question replay on Windows or build the birthday and question "
+                             "helper on macOS 14+ (swiftc)")
     args = parser.parse_args()
     if args.replay and args.uninstall:
         parser.error("--replay cannot be used with --uninstall")

@@ -34,7 +34,15 @@ cd chiikawa-usagi-codex-pet
 py -3 .\install.py
 ```
 
-`py`가 없으면 `python --version`으로 버전을 확인한 뒤 `python .\install.py`를 실행합니다. 펫 파일도 함께 설치됩니다. 생일요정과 빨간 우사기의 재생 도우미, 드래그 도우미는 macOS 전용입니다.
+`py`가 없으면 `python --version`으로 버전을 확인한 뒤 `python .\install.py`를 실행합니다.
+
+질문 카드가 뜰 때 빨간 우사기가 6초 동안 움직이고 낮은 ‘야하’가 두 번 들리게 하려면 다음 명령을 실행하세요. 처음 설치할 때는 위의 마지막 명령을 이 명령으로 바꾸면 됩니다.
+
+```powershell
+py -3 .\install.py --replay
+```
+
+이후 일반 설치 명령으로 업데이트해도 질문 동작 설정은 유지됩니다. 생일요정 동작을 음성에 맞춰 재생하는 기능과 드래그 도우미는 macOS 전용입니다.
 
 설치기는 기본 음원을 재생할 프로그램으로 `ffplay.exe`를 우선 선택합니다. 설치 시 `ffplay.exe`가 없거나 실행되지 않으면 Windows PowerShell의 [미디어 재생 기능](https://learn.microsoft.com/en-us/dotnet/api/system.windows.media.mediaplayer)을 사용합니다. [직접 준비한 음원을 가져올 때](#업데이트와-음원-교체)는 FFmpeg가 필요합니다.
 
@@ -91,7 +99,9 @@ Codex가 질문 카드를 띄우면 [빨간 우사기의 낮은 ‘야하’](CR
 | 설치 방식 | 질문 카드가 뜰 때 |
 | --- | --- |
 | Mac과 Windows 기본 설치 | ‘야하’ 1회 |
-| Mac에서 `--replay`로 설치하고 펫을 표시한 경우 | 빨간 우사기가 약 6초간 움직입니다. 처음과 약 3초 뒤에 ‘야하’가 한 번씩 들립니다. |
+| Mac과 Windows에서 `--replay`로 설치하고 도우미가 화면의 우사기를 찾은 경우 | 빨간 우사기가 약 6초간 움직입니다. 처음과 약 3초 뒤에 ‘야하’가 한 번씩 들립니다. |
+
+Windows에서는 [UI 자동화](https://learn.microsoft.com/en-us/dotnet/framework/ui-automation/ui-automation-overview)로 우사기의 위치를 찾아 그 자리에 연노란 배경과 빨간 우사기를 잠시 표시합니다. 화면을 캡처하거나 녹음하지 않습니다. 펫을 찾지 못하거나 Windows에서 애니메이션을 끈 경우에는 ‘야하’가 한 번만 들립니다. 재생 중 펫을 옮기거나 숨기면 동작이 끝나고 남은 반복을 건너뜁니다.
 
 두 번째 소리가 나기 전에 새 메시지를 보내면 남은 반복을 건너뜁니다. 직접 준비한 음원에 `red-yaha.wav`가 없으면 권한 요청 때 쓰는 소리 중 하나가 한 번 나옵니다.
 

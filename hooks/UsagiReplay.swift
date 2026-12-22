@@ -250,6 +250,16 @@ final class ReplayQueue {
         }
     }
 
+    enum Handoff { case play, wait, complete }
+
+    // Read and release under the same lock so even a cue arriving on the
+    // final check either belongs to this owner or starts a new one.
+    func handoff(elapsed: TimeInterval) -> Handoff {
+        let waiting = elapsed < 0.46
+        if takeNext(keepIfEmpty: waiting) { return .play }
+        return waiting ? .wait : .complete
+    }
+
     func takeNext(orStop stop: Bool = false, keepIfEmpty: Bool = false) -> Bool {
         guard owner, flock(mutex, LOCK_EX) == 0 else { return false }
         var cue = QueuedCue()
@@ -779,10 +789,39 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
         // Check the visible pet area after the panel is gone. It may still show
         // a birthday pose if the desktop app has paused its own animation.
         handingBack = true
-        monitor?.invalidate()
         handbackTime = CACurrentMediaTime()
         panel.orderOut(nil)
         report("panel closed")
+        // Keep ownership until the existing native-frame check is done.
+        // A question can arrive just as the fairy disappears. Starting a
+        // second pair of streams while the first pair closes can fail.
+        checkHandBack()
+    }
+
+    private func checkHandBack() {
+        guard !finished, handingBack else { return }
+        switch queue.handoff(elapsed: CACurrentMediaTime() - handbackTime) {
+        case .play:
+            guard stream != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                  (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool != true,
+                  petStillPresent() else { voice?.voiceOnly(); finish(5); return }
+            report("resumed during handback")
+            handingBack = false
+            nativeStart = nil
+            nativeLast = nil
+            nativeColumn = nil
+            nativeChanged = false
+            idleVisible = false
+            playNext(reopen: true)
+            return
+        case .wait:
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(40)) { [self] in
+                checkHandBack()
+            }
+            return
+        case .complete:
+            break
+        }
         // The watcher exits with the pet. No login item or system service.
         var watchFailed = false
         if voice != nil {
@@ -796,18 +835,26 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
             catch { watchFailed = true; report("watch launch failed") }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(460)) { [self] in
-            guard !finished else { return }
-            report("confirmed \(confirmedCount), retries \(retries), native column \(nativeColumn ?? -1), changed \(nativeChanged)")
-            if unconfirmed || observer == nil { finish(9) }
-            else if watchFailed || nativeStart == nil { finish(11) }
-            else if idleVisible { finish(0) }
-            else if nativeColumn == nil { finish(11) }
-            else if nativeColumn != nil && !nativeChanged {
-                finish((nativeLast ?? 0) - (nativeStart ?? 0) >= 0.30 ? 10 : 11)
-            }
-            else { finish(0) }
+        report("confirmed \(confirmedCount), retries \(retries), native column \(nativeColumn ?? -1), changed \(nativeChanged)")
+        if unconfirmed || observer == nil { finish(9) }
+        else if watchFailed || nativeStart == nil { finish(11) }
+        else if idleVisible { finish(0) }
+        else if nativeColumn == nil { finish(11) }
+        else if nativeColumn != nil && !nativeChanged {
+            finish((nativeLast ?? 0) - (nativeStart ?? 0) >= 0.30 ? 10 : 11)
         }
+        else { finish(0) }
+    }
+
+    private func playNext(reopen: Bool) {
+        guard loadPose() else { voice?.voiceOnly(); finish(7); return }
+        report("next message")
+        index = 0
+        retries = 0
+        startCue()
+        showFrame(repaint: reopen)
+        report("frame 1")
+        scheduleNext()
     }
 
     private func scheduleNext() {
@@ -864,16 +911,12 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
         // During the silent part of a question, yield at a loop boundary
         // so the next prompt doesn't wait for the full six seconds.
         let mayYield = !atEnd && voice?.isQuestion == true && index % images.count == 0 && voice?.running == false
-        let next = (atEnd || mayYield) && queue.takeNext(keepIfEmpty: mayYield)
-        if atEnd && !next { handBack(); return }
-        if next {
-            // The queue can switch between fairy and waiting in either direction.
-            guard loadPose() else { voice?.voiceOnly(); finish(7); return }
-            report("next message")
-            index = 0
-            retries = 0
-            startCue()
-        } else if mayYield && petStillPresent() {
+        if (atEnd || mayYield) && queue.takeNext(keepIfEmpty: true) {
+            playNext(reopen: false)
+            return
+        }
+        if atEnd { handBack(); return }
+        if mayYield && petStillPresent() {
             voice?.repeatIfDue(afterLoops: index / images.count)
         }
         showFrame()
@@ -952,7 +995,10 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async {
             if stream === self.observer { self.observer = nil; self.unconfirmed = true }
-            else if stream === self.stream && !self.handingBack { self.finish(4) }
+            else if stream === self.stream {
+                self.stream = nil
+                if !self.handingBack { self.finish(4) }
+            }
         }
     }
 
@@ -962,7 +1008,7 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
                 as? [[SCStreamFrameInfo: Any]], let status = info.first?[.status] as? Int,
               status == SCFrameStatus.complete.rawValue, let pixel = buffer.imageBuffer else { return }
         if stream === observer { observe(pixel); return }
-        guard stream === self.stream, !handingBack,
+        guard stream === self.stream,
               let surface = CVPixelBufferGetIOSurface(pixel)?.takeUnretainedValue() else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -978,6 +1024,7 @@ final class Replay: NSObject, SCStreamOutput, SCStreamDelegate {
             scheduleNext()
             clock.activate()
             monitor = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [self] _ in
+                guard !handingBack else { return }
                 if !petStillPresent() || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                     report("pet moved or hidden")
                     finish(5)
