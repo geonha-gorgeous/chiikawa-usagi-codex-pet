@@ -32,7 +32,9 @@ class WindowsBundledTest(unittest.TestCase):
             devices = ctypes.windll.winmm.waveOutGetNumDevs()
             # Exercise both bundled formats with no audible output. SDL's dummy
             # driver applies to ffplay only, not the native Windows media player.
-            for name in (hook["BIRTHDAY"], hook["COMPLETION"]):
+            self.assertEqual(hook["QUESTION"], "red-yaha.wav")
+            for name in (hook["BIRTHDAY"], hook["QUESTION"], hook["COMPLETION"]):
+                self.assertTrue((pack / "sounds" / name).is_file(), name)
                 command = hook["playback_command"](name, "0")
                 self.assertEqual(Path(command[0]).name.lower(), "powershell.exe")
                 result = subprocess.run(command, cwd=tmp, env=env, capture_output=True, timeout=8)
@@ -56,11 +58,26 @@ class WindowsIntegrationTest(unittest.TestCase):
             env = dict(os.environ, CODEX_HOME=str(home), SDL_AUDIODRIVER="dummy")
             script = home / "chiikawa-usagi/usagi.py"
             subprocess.run([sys.executable, ROOT / "install.py"], env=env, check=True, capture_output=True)
+            self.assertIn("ffplay", json.loads((script.parent / "install.json").read_bytes()))
             listing = subprocess.check_output([sys.executable, script, "--list"], env=env).splitlines()
-            self.assertEqual(len(listing), 13)
+            self.assertEqual(len(listing), 14)
+            self.assertIn(b"red-yaha.wav", listing)
             for clip in listing:
                 subprocess.run([sys.executable, script, "--preview", clip.decode("ascii")],
                                env=env, capture_output=True, check=True, timeout=15)
+
+            # A bundled question must use its own cue and leave the permission rotation alone.
+            hooks = json.loads((home / "hooks.json").read_bytes())["hooks"]
+            command = hooks["PreToolUse"][-1]["hooks"][0]["command"]
+            payload = {"session_id": "s", "turn_id": "t", "tool_name": "message_user.request_user_input_async",
+                       "tool_use_id": "q"}
+            result = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+                                    cwd=tmp, env=env, input=json.dumps(payload).encode(), check=True,
+                                    capture_output=True, timeout=45)
+            self.assertEqual(result.stderr.strip(), b"")
+            with closing(sqlite3.connect(script.parent / "state/cues.sqlite3")) as db:
+                self.assertEqual(db.execute("SELECT kind FROM cues WHERE session='s'").fetchall(), [("PreToolUse",)])
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM rotation").fetchone()[0], 0)
 
     def test_install_powershell_hooks_preview_and_remove(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -117,6 +134,8 @@ class WindowsIntegrationTest(unittest.TestCase):
 
             check_event("UserPromptSubmit", 1, 0)
             check_event("PermissionRequest", 1, 1)
+            # The legacy custom pack only supplies the birthday WAV. Questions still rotate.
+            self.assertFalse((pack / "sounds" / "red-yaha.wav").exists())
             check_event("PreToolUse", 1, 2)
             # Keep the file present so the failure happens in ffplay after launch.
             completion = pack / "sounds" / "puriyaha.mp3"

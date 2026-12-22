@@ -52,7 +52,8 @@ class BundledInstallTest(unittest.TestCase):
         for name in ("pet.json", "spritesheet.webp"):
             self.assertEqual((self.home / "pets/usagi" / name).read_bytes(),
                              (ROOT / "pet/usagi" / name).read_bytes())
-        self.assertEqual(len(CLIPS), 13)
+        self.assertEqual(len(CLIPS), 14)
+        self.assertIn("red-yaha.wav", CLIPS)
         listed = self.cli("--list", script=self.pack / "usagi.py")
         self.assertCountEqual(listed.stdout.decode().splitlines(), CLIPS.keys())
         for name in CLIPS:
@@ -73,6 +74,20 @@ class BundledInstallTest(unittest.TestCase):
         self.cli("--uninstall")
         self.assertEqual(json.loads(self.config.read_bytes()), self.original)
         self.assertEqual(set(self.snapshot()), {Path("hooks.json")})
+
+    def test_upgrade_adds_red_question_voice_without_duplicating_hooks(self):
+        self.cli()
+        cue = self.pack / "sounds/red-yaha.wav"
+        record = json.loads(self.record.read_bytes())
+        record["files"].pop(str(cue.relative_to(self.home)))
+        cue.unlink()
+        self.record.write_bytes(json.dumps(record).encode())
+        hooks = self.config.read_bytes()
+        self.cli()
+        self.assertEqual(cue.read_bytes(), (BUNDLE / cue.name).read_bytes())
+        self.assertEqual(self.config.read_bytes(), hooks)
+        self.cli("--uninstall")
+        self.assertFalse(cue.exists())
 
     def test_pet_only_then_enable_sounds(self):
         original = self.config.read_bytes()
@@ -120,7 +135,8 @@ class BundledInstallTest(unittest.TestCase):
         shutil.copytree(ROOT / "hooks", self.tmp / "hooks")
         shutil.copytree(ROOT / "pet", self.tmp / "pet")
         folder = shutil.copytree(BUNDLE, self.tmp / "sounds")
-        for name, data in (("birthday-spell-v2.wav", None), ("puriyaha.mp3", b"damaged")):
+        for name, data in (("birthday-spell-v2.wav", None), ("puriyaha.mp3", b"damaged"),
+                           ("red-yaha.wav", None), ("red-yaha.wav", b"damaged")):
             with self.subTest(clip=name):
                 path = folder / name
                 if data is None:
