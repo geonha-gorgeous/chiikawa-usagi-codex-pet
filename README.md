@@ -105,6 +105,8 @@ Windows에서는 [UI 자동화](https://learn.microsoft.com/en-us/dotnet/framewo
 
 두 번째 소리가 나기 전에 새 메시지를 보내면 남은 반복을 건너뜁니다. 직접 준비한 음원에 `red-yaha.wav`가 없으면 권한 요청 때 쓰는 소리 중 하나가 한 번 나옵니다.
 
+Windows에서 첫 질문음 재생에 실패하면 Codex가 같은 질문 신호를 다시 보낼 때 재시도합니다. 첫 소리가 정상적으로 재생됐다면 두 번째 소리가 실패해도 같은 질문을 처음부터 다시 재생하지 않습니다.
+
 설치 프로그램은 Codex의 기본 알림 설정을 바꾸지 않습니다. Mac에서 기본 질문 알림이 겹치면 `~/.codex/config.toml`의 기존 `[desktop]` 아래에 `notifications-questions-enabled = false`를 설정하고 Codex를 다시 시작하세요. 질문 배너와 기본음이 함께 꺼집니다. 채팅 안의 질문 카드와 우사기 음성은 그대로 남습니다.
 
 ## macOS에서 생일요정과 빨간 우사기 재생
